@@ -88,6 +88,20 @@ expect_failure "caBundle.mountPath must not be" \
   --set caBundle.secretName=my-ca --set caBundle.mountPath=/etc/mkonnect-registration-token
 expect_failure "caBundle.mountPath must not be" \
   --set caBundle.secretName=my-ca --set caBundle.mountPath=/etc/mkonnect-registration-token/ca
+# A directory that contains a reserved mount overlaps it too, whatever else is enabled.
+for ancestor in / /etc /etc/ /etc/../etc; do
+  expect_failure "caBundle.mountPath must not be" \
+    --set caBundle.secretName=my-ca --set caBundle.mountPath="$ancestor"
+  expect_failure "caBundle.mountPath must not be" \
+    --set caBundle.secretName=my-ca --set caBundle.mountPath="$ancestor" \
+    --set config.registrationTokenSecret.name=my-token
+done
+# A sibling whose name only starts like a reserved path does not overlap it.
+for sibling in /etc/mkonnect-ca /etc/mkonnect-registration-token-ca /datastore; do
+  render --set caBundle.secretName=my-ca --set caBundle.mountPath="$sibling" \
+    --set config.registrationTokenSecret.name=my-token >/dev/null ||
+    fail "a CA mountPath of $sibling was rejected although it overlaps no other mount"
+done
 
 expect_failure "config.registrationTokenSecret must be a map" \
   --set config.registrationTokenSecret=my-token

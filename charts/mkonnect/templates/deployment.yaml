@@ -1,8 +1,10 @@
 {{- if .Values.caBundle.secretName }}
 {{- $caMount := required "caBundle.mountPath is required when caBundle.secretName is set" .Values.caBundle.mountPath | clean }}
 {{- $tokenMount := include "mkonnect.registrationTokenMountPath" . }}
-{{- if or (eq $caMount "/etc/mkonnect") (hasPrefix "/etc/mkonnect/" $caMount) (eq $caMount "/data") (hasPrefix "/data/" $caMount) (eq $caMount $tokenMount) (hasPrefix (printf "%s/" $tokenMount) $caMount) }}
-{{- fail (printf "caBundle.mountPath must not be /data, /etc/mkonnect, %s, or a path under them: it would collide with the data, credentials or registration token mount" $tokenMount) }}
+{{- range $reserved := list "/data" "/etc/mkonnect" $tokenMount }}
+{{- if include "mkonnect.mountPathsOverlap" (list $caMount $reserved) }}
+{{- fail (printf "caBundle.mountPath must not be /data, /etc/mkonnect, %s, a path under them, or a directory that contains them (such as / or /etc): %s overlaps %s, the data, credentials or registration token mount" $tokenMount $caMount $reserved) }}
+{{- end }}
 {{- end }}
 {{- end }}
 apiVersion: apps/v1

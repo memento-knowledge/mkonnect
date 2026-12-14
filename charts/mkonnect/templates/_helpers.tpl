@@ -98,3 +98,15 @@ Directory the registration token Secret is mounted at. A sibling of the credenti
 {{- define "mkonnect.registrationTokenMountPath" -}}
 /etc/mkonnect-registration-token
 {{- end }}
+
+{{/*
+Whether two cleaned absolute mount paths overlap, in either direction: equal, one nested under the
+other, or either one "/" (which contains every path). Takes (list a b); prints "true" or nothing.
+*/}}
+{{- define "mkonnect.mountPathsOverlap" -}}
+{{- $a := index . 0 -}}
+{{- $b := index . 1 -}}
+{{- if or (eq $a $b) (eq $a "/") (eq $b "/") (hasPrefix (printf "%s/" $a) $b) (hasPrefix (printf "%s/" $b) $a) -}}
+true
+{{- end -}}
+{{- end }}

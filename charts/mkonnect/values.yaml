@@ -67,7 +67,9 @@ credentials:
 # to an absolute path such as "<mountPath>/<key>".
 #
 # mountPath is a sibling of the credentials mount (not nested under it), so the two
-# Secret mounts do not overlap.
+# Secret mounts do not overlap. The chart rejects a mountPath that overlaps /data,
+# /etc/mkonnect or /etc/mkonnect-registration-token in either direction: the same path,
+# a path under one of them, or a directory that contains one (such as / or /etc).
 caBundle:
   secretName: ""              # name of an existing Secret holding the PEM bundle; empty disables
   key: "ca-bundle.pem"        # key within that Secret holding the PEM bundle
