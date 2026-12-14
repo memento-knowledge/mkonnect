@@ -13,6 +13,29 @@ config:
   protocolVersion: "v1"
   keyFile: "/data/key"     # path inside container for ML-DSA-65 private key
 
+  # One-time registration token from the Memento portal. It is only needed on
+  # first start; once the connector has registered it is no longer used.
+  #
+  # For GitOps (Argo CD, Flux) or a secret manager (External Secrets Operator,
+  # Vault): reference an existing Secret in the release's namespace. The chart
+  # then does not write the token into its own Secret; it mounts the key
+  # read-only (mode 0440) under /etc/mkonnect-registration-token/ and sets
+  # REGISTRATION_TOKEN_FILE to it, so the token is never an environment variable.
+  # The pod does not start until the Secret exists. After the connector has
+  # registered, clear `name` first and only then delete the Secret: while `name`
+  # is set, the file must exist or the connector does not start.
+  # Quote a name or key that looks like a number. Leave registrationToken empty
+  # in this mode: the chart ignores it, but Helm still stores it in the release.
+  registrationTokenSecret:
+    name: ""                  # name of an existing Secret; empty = not used
+    key: "registration-token" # key within that Secret holding the token
+  # Alternative: the chart writes this value into its own Secret, delivered as
+  # the REGISTRATION_TOKEN environment variable. Prefer
+  # `--set-file config.registrationToken=<file>` over `--set` so the token does
+  # not land in your shell history. Ignored when registrationTokenSecret.name is
+  # set.
+  registrationToken: ""
+
 # PLUGIN_* env vars for on-prem services
 # Example: jenkins: "http://jenkins:8080"
 plugins: {}
@@ -44,7 +67,9 @@ credentials:
 # to an absolute path such as "<mountPath>/<key>".
 #
 # mountPath is a sibling of the credentials mount (not nested under it), so the two
-# Secret mounts do not overlap.
+# Secret mounts do not overlap. The chart rejects a mountPath that overlaps /data,
+# /etc/mkonnect or /etc/mkonnect-registration-token in either direction: the same path,
+# a path under one of them, or a directory that contains one (such as / or /etc).
 caBundle:
   secretName: ""              # name of an existing Secret holding the PEM bundle; empty disables
   key: "ca-bundle.pem"        # key within that Secret holding the PEM bundle

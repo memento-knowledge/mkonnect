@@ -5,8 +5,22 @@ Required configuration:
   - config.gatewayUrl: wss://<your-gateway>/ws
   - config.connectorId: UUID of this connector
 
-Register this connector via the Memento portal to receive a REGISTRATION_TOKEN,
-then upgrade: helm upgrade ... --set config.registrationToken=<token>
+{{- if include "mkonnect.registrationTokenSecret.name" . }}
+
+The registration token is read from the Secret {{ include "mkonnect.registrationTokenSecret.name" . }} (key {{ include "mkonnect.registrationTokenSecret.key" . }})
+in namespace {{ .Release.Namespace }}, mounted as a file. The pod does not start until that Secret exists.
+After the portal shows the connector as connected, clear config.registrationTokenSecret.name
+first, then delete the Secret.
+{{- if .Values.config.registrationToken }}
+config.registrationToken is also set. The chart ignores it, but Helm keeps it in the release
+history: clear it with --set config.registrationToken="".
+{{- end }}
+{{- else if not .Values.config.registrationToken }}
+
+Register this connector via the Memento portal to receive a registration token, then supply it
+with config.registrationTokenSecret.name (an existing Secret) or
+helm upgrade ... --set-file config.registrationToken=<file>
+{{- end }}
 
 After first connection, the connector stores its ML-DSA-65 key in the PVC at {{ .Values.config.keyFile }}.
 {{ if include "mkonnect.gitsync.enabled" . }}{{ $gs := include "mkonnect.gitsync.values" . | fromYaml }}{{ $name := include "mkonnect.gitsync.fullname" . }}

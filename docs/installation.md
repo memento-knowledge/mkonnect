@@ -62,9 +62,9 @@ owner-only file (group read allowed, no "other" access) that holds the token. Wh
 file is used and `REGISTRATION_TOKEN` is ignored. If the file is missing or unreadable, startup fails
 rather than falling back, so once the connector has registered, keep the file in place or unset
 `REGISTRATION_TOKEN_FILE` before deleting it. On Kubernetes, mount the `Secret` with `defaultMode`
-`0440` or `0400` and set the pod `fsGroup`; the default `0644` is rejected. The Helm chart in this
-repository still injects `REGISTRATION_TOKEN` through the environment; file support for the chart
-will follow separately.
+`0440` or `0400` and set the pod `fsGroup`; the default `0644` is rejected. The Helm chart does
+this for you when you point it at an existing Secret; see
+[Taking the token from an existing Secret (GitOps)](#taking-the-token-from-an-existing-secret-gitops).
 
 > **Security note:** `GATEWAY_URL` must be `wss://` (TLS). The connector refuses a plaintext
 > `ws://` gateway unless you explicitly set `ALLOW_INSECURE_GATEWAY=true` *and* the host is
@@ -242,8 +242,9 @@ To install a specific release instead, add `--version "${CHART_VERSION:?set CHAR
 example after the `--namespace` line. The image tag then follows that chart's `appVersion`; do not
 also set `image.tag`.
 
-The chart writes `registrationToken`, `gatewayUrl`, and `connectorId` into a Kubernetes `Secret`,
-and provisions a `PersistentVolumeClaim` so the private key survives pod restarts. See
+The chart writes `registrationToken`, `gatewayUrl`, and `connectorId` into a Kubernetes `Secret`
+(the token only when it does not come from
+[an existing Secret](#taking-the-token-from-an-existing-secret-gitops)), and provisions a `PersistentVolumeClaim` so the private key survives pod restarts. See
 [`charts/mkonnect/values.yaml`](../charts/mkonnect/values.yaml) for all options (resources,
 storage class, plugins, service account).
 
@@ -275,6 +276,120 @@ records there as Secrets. The commands in these guides assume a release named `m
 Deployment named `mkonnect` and a volume claim named `mkonnect-data`. A release name that does not
 contain `mkonnect` gives `RELEASE-mkonnect` and `RELEASE-mkonnect-data` instead (where `RELEASE`
 stands for your release name), so adjust those names in the commands.
+
+### Taking the token from an existing Secret (GitOps)
+
+With a GitOps tool such as Argo CD or Flux, values live in Git, so the registration token must not
+be one of them, and `--set-file` is not available. Instead, keep the token in a Kubernetes `Secret`
+that you (or a secret manager) create, and point the chart at it:
+
+```yaml
+config:
+  registrationTokenSecret:
+    name: mkonnect-registration-token
+    key: registration-token
+```
+
+With `config.registrationTokenSecret.name` set, the chart does not write the token into its own
+Secret and ignores `config.registrationToken`. It mounts the key read-only (mode `0440`, readable
+through the pod's `fsGroup`) under `/etc/mkonnect-registration-token/` and sets
+`REGISTRATION_TOKEN_FILE` to that file, so the token is never an environment variable and, as long
+as `config.registrationToken` is empty, never appears in the Helm release history. Helm stores every
+value you pass, including one the chart ignores, so if you move an existing release to this mode,
+also clear the old value with `--set config.registrationToken=""`. The option is available in chart
+versions released after `0.3.5`.
+
+Things to know:
+
+- **Namespace.** The chart hard-codes no namespace: every object it creates goes into the release's
+  namespace (with Argo CD, the Application's `spec.destination.namespace`). The token Secret must
+  be in that same namespace, because a pod can mount only Secrets from its own namespace.
+- **Order.** The connector pod stays in `ContainerCreating` until the Secret exists, then starts on
+  its own. You can create the Secret before or after the chart is synced.
+- **Lifetime.** The token expires 24 hours after the portal issues it and is consumed on first
+  start, so put it in your secret store shortly before the first sync.
+- **Rendering.** The chart has no `lookup` calls and no Helm hooks, so it renders the same under
+  `helm template` (which Argo CD uses) as under `helm install`.
+
+**Creating the Secret by hand.** Use an owner-only file, as in the Helm snippet above, and create
+the Secret in the release's namespace:
+
+```bash
+kubectl create secret generic mkonnect-registration-token --namespace "${NAMESPACE:?set NAMESPACE}" \
+  --from-file=registration-token="$mkonnect_config_dir/registration.token"
+```
+
+**Creating the Secret from a secret manager.** With the
+[External Secrets Operator](https://external-secrets.io/), an `ExternalSecret` such as this one
+copies the token from your store into the Secret. `example-secret-store` and the remote key are
+placeholders for your own `SecretStore` and the entry that holds the token:
+
+```yaml
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: mkonnect-registration-token
+  namespace: mkonnect              # the release's namespace
+spec:
+  refreshInterval: 1h
+  secretStoreRef:
+    kind: SecretStore
+    name: example-secret-store
+  target:
+    name: mkonnect-registration-token
+  data:
+    - secretKey: registration-token
+      remoteRef:
+        key: example/mkonnect/registration-token
+```
+
+Use the `apiVersion` your installed operator serves (older releases serve
+`external-secrets.io/v1beta1`).
+
+**An Argo CD Application.** The chart is an OCI artifact in `public.ecr.aws/h2a8k0r3`; register that
+registry in Argo CD as a Helm repository with OCI enabled, as Argo CD's documentation describes for
+your version. Pin `targetRevision` to a chart version (see [Choosing a release](#choosing-a-release)):
+
+```yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: mkonnect
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: public.ecr.aws/h2a8k0r3
+    chart: mkonnect
+    targetRevision: "X.Y.Z"        # the chart version to run
+    helm:
+      releaseName: mkonnect
+      valuesObject:
+        image:
+          repository: public.ecr.aws/h2a8k0r3/memento-connector
+        config:
+          gatewayUrl: wss://REPLACE_WITH_GATEWAY_URL/ws   # copy it exactly from the portal
+          connectorId: REPLACE_WITH_CONNECTOR_ID
+          registrationTokenSecret:
+            name: mkonnect-registration-token
+            key: registration-token
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: mkonnect
+  syncPolicy:
+    syncOptions:
+      - CreateNamespace=true
+```
+
+The Gateway URL and Connector ID are not secrets, so they can live in Git. If your policy keeps
+them out of Git as well, put them in the same Secret store and pass them through your own values
+mechanism; the chart reads only the registration token from an existing Secret.
+
+After the portal shows the connector as **connected**, remove the token in this order (see
+[Remove the registration token after verification](#remove-the-registration-token-after-verification)):
+first remove `registrationTokenSecret` from the values in Git and sync, then delete the Secret
+(and its `ExternalSecret` and the entry in your store). While `registrationTokenSecret.name` is
+set, the file must exist: a pod that restarts without it does not start.
 
 ## Verify the connection
 
@@ -369,6 +484,30 @@ revisions, which can remain accessible to users with permission to read Helm rel
 The token is one-time and consumed, but restrict access to the cluster Secret and every Helm
 revision. If policy requires the token to be absent from all retained release metadata, involve the
 cluster administrator in the release-history retention procedure before deployment.
+
+**Kubernetes, token from an existing Secret:** stop referencing the Secret first, then delete it.
+The order matters: while `config.registrationTokenSecret.name` is set, the connector requires the
+file, so a pod that restarts after the Secret is gone does not start. With GitOps, remove
+`registrationTokenSecret` from the values in Git and sync. With Helm, clear the value; there is no
+local token file to remove in this mode:
+
+```bash
+CHART_VERSION=$(helm list --namespace "${NAMESPACE:?set NAMESPACE}" --filter '^mkonnect$' --output json | jq -r '.[0].chart // empty | sub("^mkonnect-"; "")')
+helm upgrade mkonnect oci://public.ecr.aws/h2a8k0r3/mkonnect \
+  --namespace "$NAMESPACE" --version "${CHART_VERSION:?could not read the installed chart version; check NAMESPACE}" \
+  --reuse-values \
+  --set config.registrationTokenSecret.name=""
+```
+
+Then delete the Secret (with the External Secrets Operator, delete the `ExternalSecret`, which by
+default deletes the Secret it created, and remove the entry from your store):
+
+```bash
+kubectl delete secret mkonnect-registration-token --namespace "${NAMESPACE:?set NAMESPACE}"
+```
+
+In this mode the token does not enter the Helm release history, unless `config.registrationToken`
+was also set.
 
 ## Upgrading
 

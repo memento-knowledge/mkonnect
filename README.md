@@ -100,7 +100,7 @@ Runtime configuration comes from environment variables (internal-tool credential
 | `GATEWAY_URL` | yes | Secure WebSocket URL of the Bridge Gateway. Copy it exactly from the Memento portal; it must use `wss://`. |
 | `CONNECTOR_ID` | yes | Stable UUID identifying this connector instance. |
 | `REGISTRATION_TOKEN` | first run only | One-time token used to register a new connector. Not needed after the private key has been issued and persisted. |
-| `REGISTRATION_TOKEN_FILE` | no | Absolute path to a file containing the registration token, as an alternative to `REGISTRATION_TOKEN` (for example a mounted Kubernetes `Secret`). When set, the file is used and `REGISTRATION_TOKEN` is ignored. The connector exits with an error if the file is missing or unreadable, and does not fall back to `REGISTRATION_TOKEN`; so after the connector has registered, either keep the file in place or unset this variable, because deleting the file while the variable is still set makes startup fail. The file must be a regular file of at most 4 KiB, not accessible by "other" and not writable by group (group read is allowed); a single trailing newline is removed. On Kubernetes, mount the `Secret` with `defaultMode` `0440` or `0400` and set the pod `fsGroup`; the default `0644` is rejected. The Helm chart in this repository still injects `REGISTRATION_TOKEN` through the environment; file support for the chart will follow separately. |
+| `REGISTRATION_TOKEN_FILE` | no | Absolute path to a file containing the registration token, as an alternative to `REGISTRATION_TOKEN` (for example a mounted Kubernetes `Secret`). When set, the file is used and `REGISTRATION_TOKEN` is ignored. The connector exits with an error if the file is missing or unreadable, and does not fall back to `REGISTRATION_TOKEN`; so after the connector has registered, either keep the file in place or unset this variable, because deleting the file while the variable is still set makes startup fail. The file must be a regular file of at most 4 KiB, not accessible by "other" and not writable by group (group read is allowed); a single trailing newline is removed. On Kubernetes, mount the `Secret` with `defaultMode` `0440` or `0400` and set the pod `fsGroup`; the default `0644` is rejected. The Helm chart does this when `config.registrationTokenSecret.name` names an existing Secret. |
 | `KEY_FILE` | no | Path to the ML-DSA-65 private key file. Defaults to `~/.mkonnect/key`. |
 | `PROTOCOL_VERSION` | no | Wire protocol version to negotiate. Defaults to `v1`. |
 | `CREDS_FILE` | no | Path to the local credential store written by `connector config set`. Defaults to `/data/credentials.json`. |
@@ -187,7 +187,10 @@ The container image is a distroless, non-root, statically linked binary — see 
 
 Follow the [Helm installation guide](docs/installation.md#option-b--kubernetes-helm). It passes the
 token using `--set-file`, retains it until the portal confirms registration, and explains the
-remaining Helm release-history exposure. The chart provisions a `PersistentVolumeClaim` so the
+remaining Helm release-history exposure. For GitOps (Argo CD, Flux) or a secret manager, the chart
+can instead read the token from an existing Secret; see
+[Taking the token from an existing Secret](docs/installation.md#taking-the-token-from-an-existing-secret-gitops).
+The chart provisions a `PersistentVolumeClaim` so the
 ML-DSA-65 key survives pod restarts. See [charts/mkonnect/values.yaml](charts/mkonnect/values.yaml)
 for all options.
 

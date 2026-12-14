@@ -1,7 +1,10 @@
 {{- if .Values.caBundle.secretName }}
 {{- $caMount := required "caBundle.mountPath is required when caBundle.secretName is set" .Values.caBundle.mountPath | clean }}
-{{- if or (eq $caMount "/etc/mkonnect") (hasPrefix "/etc/mkonnect/" $caMount) (eq $caMount "/data") (hasPrefix "/data/" $caMount) }}
-{{- fail "caBundle.mountPath must not be /data, /etc/mkonnect, or a path under them: it would collide with the data or credentials mount" }}
+{{- $tokenMount := include "mkonnect.registrationTokenMountPath" . }}
+{{- range $reserved := list "/data" "/etc/mkonnect" $tokenMount }}
+{{- if include "mkonnect.mountPathsOverlap" (list $caMount $reserved) }}
+{{- fail (printf "caBundle.mountPath must not be /data, /etc/mkonnect, %s, a path under them, or a directory that contains them (such as / or /etc): %s overlaps %s, the data, credentials or registration token mount" $tokenMount $caMount $reserved) }}
+{{- end }}
 {{- end }}
 {{- end }}
 apiVersion: apps/v1
@@ -24,6 +27,7 @@ spec:
         runAsNonRoot: true
         runAsUser: 65532
         fsGroup: 65532
+      {{- $tokenSecret := include "mkonnect.registrationTokenSecret.name" . }}
       serviceAccountName: {{ include "mkonnect.serviceAccountName" . }}
       containers:
         - name: mkonnect
@@ -45,6 +49,11 @@ spec:
             - name: CA_BUNDLE
               value: {{ printf "%s/%s" (required "caBundle.mountPath is required when caBundle.secretName is set" .Values.caBundle.mountPath | clean) (required "caBundle.key is required when caBundle.secretName is set" .Values.caBundle.key) | quote }}
             {{- end }}
+            {{- if $tokenSecret }}
+            # Read from the mounted Secret; the connector then ignores REGISTRATION_TOKEN.
+            - name: REGISTRATION_TOKEN_FILE
+              value: {{ printf "%s/%s" (include "mkonnect.registrationTokenMountPath" .) (include "mkonnect.registrationTokenSecret.key" .) | quote }}
+            {{- end }}
             {{- range $plugin, $url := .Values.plugins }}
             - name: PLUGIN_{{ $plugin | upper }}
               value: {{ $url | quote }}
@@ -60,6 +69,11 @@ spec:
             {{- if .Values.caBundle.secretName }}
             - name: ca-bundle
               mountPath: {{ .Values.caBundle.mountPath | clean | quote }}
+              readOnly: true
+            {{- end }}
+            {{- if $tokenSecret }}
+            - name: registration-token
+              mountPath: {{ include "mkonnect.registrationTokenMountPath" . | quote }}
               readOnly: true
             {{- end }}
           resources:
@@ -103,4 +117,16 @@ spec:
             items:
               - key: {{ required "caBundle.key is required when caBundle.secretName is set" .Values.caBundle.key | quote }}
                 path: {{ .Values.caBundle.key | quote }}
+        {{- end }}
+        {{- if $tokenSecret }}
+        - name: registration-token
+          secret:
+            secretName: {{ $tokenSecret | quote }}
+            # 0440 (r--r-----), as for the credentials mount: the connector reads the token
+            # through the pod's fsGroup and rejects a token file that others can read or its
+            # group can write.
+            defaultMode: 0440
+            items:
+              - key: {{ include "mkonnect.registrationTokenSecret.key" . | quote }}
+                path: {{ include "mkonnect.registrationTokenSecret.key" . | quote }}
         {{- end }}
