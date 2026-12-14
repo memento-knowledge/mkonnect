@@ -51,3 +51,30 @@ Service account name
 {{- default "default" .Values.serviceAccount.name }}
 {{- end }}
 {{- end }}
+
+{{/*
+The existing Secret that holds the connector's one-time registration token
+(config.registrationTokenSecret.name), or empty when the token is not taken from one. Read with
+`dig` so a release whose stored values predate the setting (helm upgrade --reuse-values on Helm 3)
+renders as before.
+*/}}
+{{- define "mkonnect.registrationTokenSecret.name" -}}
+{{- dig "registrationTokenSecret" "name" "" (.Values.config | default dict) | toString -}}
+{{- end }}
+
+{{/*
+The key within that Secret (config.registrationTokenSecret.key). Fails the render when the Secret is
+named and the key is empty.
+*/}}
+{{- define "mkonnect.registrationTokenSecret.key" -}}
+{{- $key := dig "registrationTokenSecret" "key" "registration-token" (.Values.config | default dict) | toString -}}
+{{- required "config.registrationTokenSecret.key is required when config.registrationTokenSecret.name is set" $key -}}
+{{- end }}
+
+{{/*
+Directory the registration token Secret is mounted at. A sibling of the credentials mount
+(/etc/mkonnect) and of the CA bundle mount, never nested in either.
+*/}}
+{{- define "mkonnect.registrationTokenMountPath" -}}
+/etc/mkonnect-registration-token
+{{- end }}

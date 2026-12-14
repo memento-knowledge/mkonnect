@@ -111,6 +111,9 @@ jobs:
       - name: Run chart CA-bundle render tests
         run: bash scripts/chart-ca-bundle_test.sh
 
+      - name: Run chart registration-token render tests
+        run: bash scripts/chart-registration-token_test.sh
+
       - name: Run chart git-sync render tests
         run: bash scripts/chart-gitsync_test.sh
 
