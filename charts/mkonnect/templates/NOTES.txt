@@ -11,6 +11,10 @@ The registration token is read from the Secret {{ include "mkonnect.registration
 in namespace {{ .Release.Namespace }}, mounted as a file. The pod does not start until that Secret exists.
 After the portal shows the connector as connected, clear config.registrationTokenSecret.name
 first, then delete the Secret.
+{{- if .Values.config.registrationToken }}
+config.registrationToken is also set. The chart ignores it, but Helm keeps it in the release
+history: clear it with --set config.registrationToken="".
+{{- end }}
 {{- else if not .Values.config.registrationToken }}
 
 Register this connector via the Memento portal to receive a registration token, then supply it

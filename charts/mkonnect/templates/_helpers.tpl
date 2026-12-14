@@ -53,13 +53,33 @@ Service account name
 {{- end }}
 
 {{/*
+One field of config.registrationTokenSecret as a string, or the default when it is absent. Takes
+(list $ctx field default). Fails when config.registrationTokenSecret is not a map. A number in a
+values file (an unquoted all-digit name) is a float64 after YAML parsing, which toString would print
+in exponent form (1.2345678e+07), so whole numbers are printed as integers.
+*/}}
+{{- define "mkonnect.registrationTokenSecret.field" -}}
+{{- $ctx := index . 0 -}}
+{{- $ref := dig "registrationTokenSecret" dict ($ctx.Values.config | default dict) | default dict -}}
+{{- if not (kindIs "map" $ref) -}}
+{{- fail "config.registrationTokenSecret must be a map with `name` and `key`, for example --set config.registrationTokenSecret.name=my-secret" -}}
+{{- end -}}
+{{- $v := dig (index . 1) (index . 2) $ref -}}
+{{- if and (kindIs "float64" $v) (eq $v (floor $v)) -}}
+{{- $v | int64 -}}
+{{- else -}}
+{{- $v | toString -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 The existing Secret that holds the connector's one-time registration token
 (config.registrationTokenSecret.name), or empty when the token is not taken from one. Read with
 `dig` so a release whose stored values predate the setting (helm upgrade --reuse-values on Helm 3)
 renders as before.
 */}}
 {{- define "mkonnect.registrationTokenSecret.name" -}}
-{{- dig "registrationTokenSecret" "name" "" (.Values.config | default dict) | toString -}}
+{{- include "mkonnect.registrationTokenSecret.field" (list . "name" "") -}}
 {{- end }}
 
 {{/*
@@ -67,7 +87,7 @@ The key within that Secret (config.registrationTokenSecret.key). Fails the rende
 named and the key is empty.
 */}}
 {{- define "mkonnect.registrationTokenSecret.key" -}}
-{{- $key := dig "registrationTokenSecret" "key" "registration-token" (.Values.config | default dict) | toString -}}
+{{- $key := include "mkonnect.registrationTokenSecret.field" (list . "key" "registration-token") -}}
 {{- required "config.registrationTokenSecret.key is required when config.registrationTokenSecret.name is set" $key -}}
 {{- end }}
 

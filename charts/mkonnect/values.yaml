@@ -24,6 +24,8 @@ config:
   # The pod does not start until the Secret exists. After the connector has
   # registered, clear `name` first and only then delete the Secret: while `name`
   # is set, the file must exist or the connector does not start.
+  # Quote a name or key that looks like a number. Leave registrationToken empty
+  # in this mode: the chart ignores it, but Helm still stores it in the release.
   registrationTokenSecret:
     name: ""                  # name of an existing Secret; empty = not used
     key: "registration-token" # key within that Secret holding the token

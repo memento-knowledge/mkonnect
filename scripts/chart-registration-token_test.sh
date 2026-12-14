@@ -89,6 +89,17 @@ expect_failure "caBundle.mountPath must not be" \
 expect_failure "caBundle.mountPath must not be" \
   --set caBundle.secretName=my-ca --set caBundle.mountPath=/etc/mkonnect-registration-token/ca
 
+expect_failure "config.registrationTokenSecret must be a map" \
+  --set config.registrationTokenSecret=my-token
+
+# A numeric-looking name or key in a values file (read as a float) keeps its digits.
+values_file=$(mktemp)
+trap 'rm -f "$values_file"' EXIT
+printf 'config:\n  registrationTokenSecret:\n    name: 12345678\n    key: 20261214\n' >"$values_file"
+out=$(render -f "$values_file")
+grep -q 'secretName: "12345678"' <<<"$out" || fail "numeric Secret name not rendered as written"
+grep -q 'value: "/etc/mkonnect-registration-token/20261214"' <<<"$out" || fail "numeric key not rendered as written"
+
 # 7. Stored values from a chart without the setting (helm upgrade --reuse-values on Helm 3) render
 #    as the value path did.
 if ! diff <(render --set "config.registrationToken=$value_token") \

@@ -293,9 +293,11 @@ config:
 With `config.registrationTokenSecret.name` set, the chart does not write the token into its own
 Secret and ignores `config.registrationToken`. It mounts the key read-only (mode `0440`, readable
 through the pod's `fsGroup`) under `/etc/mkonnect-registration-token/` and sets
-`REGISTRATION_TOKEN_FILE` to that file, so the token is never an environment variable and never
-appears in the Helm release history. The option is available in chart versions released after
-`0.3.5`.
+`REGISTRATION_TOKEN_FILE` to that file, so the token is never an environment variable and, as long
+as `config.registrationToken` is empty, never appears in the Helm release history. Helm stores every
+value you pass, including one the chart ignores, so if you move an existing release to this mode,
+also clear the old value with `--set config.registrationToken=""`. The option is available in chart
+versions released after `0.3.5`.
 
 Things to know:
 
@@ -486,8 +488,17 @@ cluster administrator in the release-history retention procedure before deployme
 **Kubernetes, token from an existing Secret:** stop referencing the Secret first, then delete it.
 The order matters: while `config.registrationTokenSecret.name` is set, the connector requires the
 file, so a pod that restarts after the Secret is gone does not start. With GitOps, remove
-`registrationTokenSecret` from the values in Git and sync. With Helm, run the command above with
-`--set config.registrationTokenSecret.name=""` in place of `--set config.registrationToken=""`.
+`registrationTokenSecret` from the values in Git and sync. With Helm, clear the value; there is no
+local token file to remove in this mode:
+
+```bash
+CHART_VERSION=$(helm list --namespace "${NAMESPACE:?set NAMESPACE}" --filter '^mkonnect$' --output json | jq -r '.[0].chart // empty | sub("^mkonnect-"; "")')
+helm upgrade mkonnect oci://public.ecr.aws/h2a8k0r3/mkonnect \
+  --namespace "$NAMESPACE" --version "${CHART_VERSION:?could not read the installed chart version; check NAMESPACE}" \
+  --reuse-values \
+  --set config.registrationTokenSecret.name=""
+```
+
 Then delete the Secret (with the External Secrets Operator, delete the `ExternalSecret`, which by
 default deletes the Secret it created, and remove the entry from your store):
 
@@ -495,7 +506,8 @@ default deletes the Secret it created, and remove the entry from your store):
 kubectl delete secret mkonnect-registration-token --namespace "${NAMESPACE:?set NAMESPACE}"
 ```
 
-In this mode the token never enters the Helm release history.
+In this mode the token does not enter the Helm release history, unless `config.registrationToken`
+was also set.
 
 ## Upgrading
 
