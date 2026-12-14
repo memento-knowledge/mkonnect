@@ -27,7 +27,9 @@ The connector is deliberately lightweight. A single instance needs:
 - **Outbound HTTPS (443) only.** The connector dials *out* to the Memento Bridge Gateway (`wss://`)
   and to Memento's container registry. It never accepts inbound connections, so no inbound firewall
   rules or port-forwarding are required. It also needs outbound access to whichever internal tools
-  you want to bridge (e.g. Jenkins, Prometheus) on their own ports.
+  you want to bridge (e.g. Jenkins, Prometheus) on their own ports. Allow the gateway and the
+  registry by **host name** (the host of your Gateway URL, and `public.ecr.aws`), not by IP
+  address: the gateway's load balancer has no fixed addresses, and they can change without notice.
 
 **Running several tools through one connector.** A single connector can bridge many tools at once —
 each is just another plugin name in its registry and credential store — and its footprint is driven
@@ -251,6 +253,12 @@ Keep the owner-only token file until [the portal confirms the connector is conne
 If installation fails, it remains outside your checkout so you can retry without re-entering it;
 the `upgrade --install` command is safe to rerun after correcting the failure, as long as you rerun
 it with the same `--namespace`.
+
+> **Warning: a release with git-sync.** Once you have enabled the [git-sync add-on](git-sync.md) in
+> this release, do not rerun the command above as written: without `--reset-then-reuse-values` it
+> resets `gitSync.enabled` to `false`, and Helm deletes the git-sync Deployment and its volume,
+> which holds that connector's signing key and all mirrors. Upgrade such a release as described in
+> the [git-sync Helm notes](git-sync.md#option-b-kubernetes-helm).
 
 ### Use one namespace for every command
 
