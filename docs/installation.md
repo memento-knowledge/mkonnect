@@ -27,9 +27,12 @@ The connector is deliberately lightweight. A single instance needs:
 - **Outbound HTTPS (443) only.** The connector dials *out* to the Memento Bridge Gateway (`wss://`)
   and to Memento's container registry. It never accepts inbound connections, so no inbound firewall
   rules or port-forwarding are required. It also needs outbound access to whichever internal tools
-  you want to bridge (e.g. Jenkins, Prometheus) on their own ports. Allow the gateway and the
-  registry by **host name** (the host of your Gateway URL, and `public.ecr.aws`), not by IP
-  address: the gateway's load balancer has no fixed addresses, and they can change without notice.
+  you want to bridge (e.g. Jenkins, Prometheus) on their own ports. Allow these destinations by
+  **host name**, not by IP address: the addresses behind them can change without notice. The
+  gateway is the host of your Gateway URL. The registry is `public.ecr.aws`, which redirects each
+  image layer download to a CloudFront host (a `*.cloudfront.net` name that can also change), so
+  allow that too. If your allow-list cannot include it, copy the image and the chart into a
+  registry you run and point `image.repository` at your copy.
 
 **Running several tools through one connector.** A single connector can bridge many tools at once —
 each is just another plugin name in its registry and credential store — and its footprint is driven
