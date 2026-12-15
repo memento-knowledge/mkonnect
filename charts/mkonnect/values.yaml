@@ -8,7 +8,7 @@ image:
   tag: ""
 
 config:
-  gatewayUrl: ""           # required: wss://<customer-slug>.bridge.memento-platform.com/ws
+  gatewayUrl: ""           # required: the full wss:// Gateway URL, copied exactly from the portal
   connectorId: ""          # required: UUID of this connector
   protocolVersion: "v1"
   keyFile: "/data/key"     # path inside container for ML-DSA-65 private key

@@ -50,7 +50,14 @@ tools it serves:
 
 ### What you'll collect from the Memento portal
 
-Open the Memento portal, go to **Integrations → On-Prem Connector**, and note:
+Open the Memento portal, go to **Integrations → On-Prem Connector**, and note the values below.
+The tab is shown to users with the **Account Owner** or **Security Admin** role, or the **Project
+Owner** role on that project, once the project has an integration that can run on-prem; they can
+issue the registration token and see the install values. If you do not see it, ask someone with one
+of those roles to issue the token, or ask Memento to give you one of those roles.
+Newer portal versions also show these values, with the token taken from an existing Secret, as a
+ready values file under **Install with a values file**; see
+[Taking the token from an existing Secret (GitOps)](#taking-the-token-from-an-existing-secret-gitops).
 
 | Value | Used as | Notes |
 |---|---|---|
@@ -379,7 +386,7 @@ spec:
         image:
           repository: public.ecr.aws/h2a8k0r3/memento-connector
         config:
-          gatewayUrl: wss://REPLACE_WITH_GATEWAY_URL/ws   # copy it exactly from the portal
+          gatewayUrl: REPLACE_WITH_GATEWAY_URL   # the whole wss:// URL, path included, copied exactly from the portal
           connectorId: REPLACE_WITH_CONNECTOR_ID
           registrationTokenSecret:
             name: mkonnect-registration-token
