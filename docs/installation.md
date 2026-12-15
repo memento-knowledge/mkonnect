@@ -51,13 +51,13 @@ tools it serves:
 ### What you'll collect from the Memento portal
 
 Open the Memento portal, go to **Integrations → On-Prem Connector**, and note the values below.
-The tab is shown to users with the **Account Owner** or **Security Admin** role, or the **Project
-Owner** role on that project, once the project has an integration that can run on-prem; they can
-issue the registration token and see the install values. If you do not see it, ask someone with one
-of those roles to issue the token, or ask Memento to give you one of those roles.
-Newer portal versions also show these values, with the token taken from an existing Secret, as a
-ready values file under **Install with a values file**; see
-[Taking the token from an existing Secret (GitOps)](#taking-the-token-from-an-existing-secret-gitops).
+The tab is shown to users with the **Account owner** or **Security admin** role, or the **Project
+owner** role on that project, once the project has an integration that can run on-prem; they can
+issue the registration token and see the install values. If you do not see it, first check that the
+project has such an integration; otherwise ask someone with one of those roles to issue the token,
+or ask Memento to give you one of those roles. If the tab shows an **Install with a values file**
+section, it gives these values as a ready values file, with the token taken from an existing Secret;
+see [Taking the token from an existing Secret (GitOps)](#taking-the-token-from-an-existing-secret-gitops).
 
 | Value | Used as | Notes |
 |---|---|---|
