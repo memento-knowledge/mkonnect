@@ -430,7 +430,15 @@ func (s *Store) save() error {
 	if err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(filepath.Dir(s.path), ".credentials-*.tmp")
+	return WriteFileAtomic(s.path, ".credentials-*.tmp", data)
+}
+
+// WriteFileAtomic replaces path with data, mode 0600. It writes a temporary file in the
+// same directory (os.CreateTemp: O_EXCL and a unique name, so a planted symlink is never
+// followed), chmods it to 0600 whatever the umask, syncs it and renames it over path,
+// so a crash never leaves a truncated file. pattern names the temporary file.
+func WriteFileAtomic(path, pattern string, data []byte) error {
+	f, err := os.CreateTemp(filepath.Dir(path), pattern)
 	if err != nil {
 		return err
 	}
@@ -457,5 +465,5 @@ func (s *Store) save() error {
 		return err
 	}
 	ok = true
-	return os.Rename(tmp, s.path)
+	return os.Rename(tmp, path)
 }
