@@ -55,7 +55,9 @@ func TestRefusalAfterA307Or308IsACredentialRejection(t *testing.T) {
 
 func TestTokenRefusalAfterA308IsACredentialRejection(t *testing.T) {
 	h := newHarness(t, map[string]http.HandlerFunc{appHost: mux(map[string]http.HandlerFunc{
-		"/api/login":    func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/api/v2/login", http.StatusPermanentRedirect) },
+		"/api/login": func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/api/v2/login", http.StatusPermanentRedirect)
+		},
 		"/api/v2/login": func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusUnauthorized) },
 	})})
 	_, err := signIn(h, tokenCred(nil))
