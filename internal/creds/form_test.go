@@ -102,7 +102,20 @@ func TestFormCredentialRejectsInvalidSettingsWithoutLeakingThePassword(t *testin
 		{"max session above 4h", func(c *creds.Credential) { c.Form.MaxSession = "5h" }},
 		{"unitless max session", func(c *creds.Credential) { c.Form.MaxSession = "60" }},
 		{"max token life above 24h", func(c *creds.Credential) { c.Form.MaxTokenLife = "25h" }},
-		{"max token life below max session", func(c *creds.Credential) { c.Form.MaxSession = "2h"; c.Form.MaxTokenLife = "1h" }},
+		{"base URL without host name", func(c *creds.Credential) { c.BaseURL = "https://:443" }},
+		{"login path with percent escape", func(c *creds.Credential) { c.Form.LoginPostPath = "/a%2Fb" }},
+		{"cookie token storage with bad name", func(c *creds.Credential) { c.Form.TokenStorage = "cookie:a=b;c" }},
+		{"hidden field duplicated", func(c *creds.Credential) {
+			c.Form.LoginPagePath = "/login"
+			c.Form.HiddenFields = []string{"csrf", "csrf"}
+		}},
+		{"hidden field is the password field", func(c *creds.Credential) {
+			c.Form.LoginPagePath = "/login"
+			c.Form.HiddenFields = []string{c.Form.PasswordField}
+		}},
+		{"strip headers on a form tool", func(c *creds.Credential) { c.StripHeaders = []string{"X-A"} }},
+		{"strip query params on a form tool", func(c *creds.Credential) { c.StripQueryParams = []string{"a"} }},
+		{"upstream timeout on a form tool", func(c *creds.Credential) { c.UpstreamTimeout = "30s" }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -128,6 +141,8 @@ func TestCookieRecipeRules(t *testing.T) {
 		{"bad cookie name", func(r *creds.FormRecipe) { r.SessionCookies = []string{"bad;name"} }},
 		{"no sign-out path", func(r *creds.FormRecipe) { r.SignOutPath = "" }},
 		{"token settings on a cookie kind", func(r *creds.FormRecipe) { r.TokenHeader = "X: ${token}" }},
+		{"max token life on a cookie kind", func(r *creds.FormRecipe) { r.MaxTokenLife = "1h" }},
+		{"cookie listed twice", func(r *creds.FormRecipe) { r.SessionCookies = []string{"sid", "sid"} }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -141,7 +156,7 @@ func TestCookieRecipeRules(t *testing.T) {
 }
 
 func TestLoginHostAcceptsHostAndPort(t *testing.T) {
-	for _, h := range []string{"login.example.test", "login.example.test:8443"} {
+	for _, h := range []string{"login.example.test", "login.example.test:8443", "[2001:db8::1]:8443", "192.0.2.10"} {
 		c := formCredential(tokenRecipe())
 		c.Form.LoginHost = h
 		if err := c.Validate(); err != nil {
@@ -219,5 +234,34 @@ func TestStoreFormRoundTrip(t *testing.T) {
 	}
 	if m["portal"]["auth"] != "form" || m["portal"]["form"] == nil {
 		t.Fatalf("unexpected file shape: %s", raw)
+	}
+}
+
+func TestLoginHostRejectsMalformedHosts(t *testing.T) {
+	for _, h := range []string{
+		"login.example.test:", "login.example.test:0", "login.example.test:65536", "login.example.test:08443",
+		"a,b", "*", "a;b", "a=b&c", "login\u00a0host", "login\u2028host", "[::1", "[192.0.2.1]", "[::1]x", ":8443",
+	} {
+		c := formCredential(tokenRecipe())
+		c.Form.LoginHost = h
+		if err := c.Validate(); err == nil {
+			t.Errorf("login host %q: expected a validation error", h)
+		}
+	}
+}
+
+func TestMaxTokenLifeShorterThanMaxSessionIsAllowed(t *testing.T) {
+	r := tokenRecipe()
+	r.MaxTokenLife = "30m"
+	if err := formCredential(r).Validate(); err != nil {
+		t.Fatalf("a stricter token life must be accepted: %v", err)
+	}
+}
+
+func TestRecipeRefusesUnknownKeys(t *testing.T) {
+	var r creds.FormRecipe
+	err := json.Unmarshal([]byte(`{"login_post_path":"/login","sign_out_paht":"/logout"}`), &r)
+	if err == nil {
+		t.Fatal("a misspelt recipe key must be refused")
 	}
 }

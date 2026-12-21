@@ -126,6 +126,24 @@ func TestConfigSetWarnsWhenSignInRecipeCleared(t *testing.T) {
 	}
 }
 
+func TestConfigSetWarnsWhenARecipeSettingIsDropped(t *testing.T) {
+	credsPath := filepath.Join(t.TempDir(), "credentials.json")
+	t.Setenv("CREDS_FILE", credsPath)
+	var out bytes.Buffer
+	if err := cli.Run(tokenFormArgs("--sign-out-path", "/api/logout"), strings.NewReader(cliFormPassword), &out); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	// A password rotation that re-passes the required flags but not the optional ones.
+	rotate := replaceArg(tokenFormArgs(), "30m", "60m")
+	if err := cli.Run(rotate, strings.NewReader(cliFormPassword), &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "cleared the previously configured sign-out-path") {
+		t.Fatalf("expected a sign-out-path warning:\n%s", out.String())
+	}
+}
+
 func replaceArg(args []string, from, to string) []string {
 	out := append([]string(nil), args...)
 	for i, a := range out {

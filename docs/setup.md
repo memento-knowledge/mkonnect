@@ -517,7 +517,7 @@ the Jenkins API token is the `token` and is sent as the password.
 ## Sign-in-only tools
 
 > **Status:** this release stores and validates sign-in-only tools, refuses to forward requests to
-> them, and reports them in the portal. Signing in (`web_sign_in` / `web_sign_out`) arrives in the
+> them, and reports them to the platform. Signing in (`web_sign_in` / `web_sign_out`) arrives in the
 > next release; until then, **Test** in the portal reports `sign_in_not_supported_yet`.
 
 Some checks need a web application **signed in** as a service account: for example, a browser
@@ -579,15 +579,28 @@ unset TOOL_TOKEN
 | `--signed-in-check-path` | A path that answers `2xx` only when signed in. No redirect is followed: a redirect to the login page means "not signed in". |
 | `--sign-out-path` | Ends a session (`POST`). Required for the cookie kind. |
 | `--max-session` | The longest a session lives. Default `60m`, at most `4h`. |
-| `--max-token-life` | The longest a token that cannot be signed out may stay valid. Default `--max-session`, at most `24h`. Without a sign-out path, a token that is not a JWT, or whose `exp` is later than this, is refused. |
+| `--max-token-life` | The longest a token that cannot be signed out may stay valid. Token kind only. Default `--max-session`, at most `24h`; it may be shorter. Without a sign-out path, a token that is not a JWT, or whose `exp` is later than this, is refused. |
 | `--single-session` | On by default: one live session at a time, for applications that allow one session per user. Turn it off (`--single-session=false`) only if the application allows parallel sessions. |
 
 Paths are absolute from the origin root: the base URL's own path does not prefix them. Paths must
-start with a single `/`; only `--signed-in-check-path` may carry a query string.
+start with a single `/` and are taken literally: no `%` escape, backslash, `#` or space. Only
+`--signed-in-check-path` may carry a query string. `--strip-headers`, `--strip-query-params` and
+`--upstream-timeout` are refused on a sign-in-only tool, because it forwards no request.
+
+`config set` replaces the whole entry. When you rotate the password, pass every recipe flag
+again; the command warns about each optional setting (for example `--sign-out-path` or
+`--max-session`) that the new command would clear.
+
+> **Upgrade and rollback.** A credentials file with a `form` entry needs this release or later.
+> An older connector refuses the whole file: it does not start, so every tool stops, not only
+> this one, and its CLI cannot read the file either. Remove the `form` entry before rolling back
+> to an older release.
 
 In a mounted credentials file (see [Mounting a Secret as the credential file](#mounting-a-secret-as-the-credential-file-kubernetes)),
 a sign-in-only tool has `"auth": "form"`, the `username`, the password as `token`, and the recipe
-under `form`, with the flag names in snake case:
+under `form`, with the flag names in snake case. An unknown key under `form` (a misspelt setting)
+is refused, so the file does not load until it is corrected. The file needs this release or later
+(see **Upgrade and rollback** above):
 
 ```json
 {
@@ -682,6 +695,9 @@ card) in the Memento portal:
   `connected`. The test therefore shows that the base URL answers, not that the credential is
   right: a tool that answers its base URL without asking for a credential, or redirects it to a
   sign-in page, reads `connected` even with a wrong token.
+- A [sign-in-only tool](#sign-in-only-tools) is not probed with `HEAD`. In this release its test
+  sends no request and reports `unreachable` with the diagnostic `sign_in_not_supported_yet`, so
+  the tool shows **configured (error)** even when it is set up correctly.
 
 ## Tuning the upstream timeout
 
@@ -732,6 +748,7 @@ See the [project README's Limits section](../README.md#limits) for the connector
 | `auth_failure` (401/403) | The tool rejected the credential. Re-check the token/username and re-run `connector config set` (or update the mounted Secret and restart the workload). For bearer tools, confirm the token has the needed scopes. |
 | `unreachable` | The connector couldn't open a connection to the base URL. Confirm the URL and port are correct and reachable from the connector's network location, and that DNS resolves. For Docker, remember that `localhost` is the connector container; see [Reaching a tool from Docker](#reaching-a-tool-from-docker). Diagnostics are intentionally coarse (no internal addresses are sent to the platform). |
 | `timeout` | The tool accepted the connection but didn't respond in time. Check the tool's health and any intermediate proxy. If the tool is simply slow (large commits, a slow self-managed instance), raise its request timeout — see [Tuning the upstream timeout](#tuning-the-upstream-timeout). (The **Test connection** probe itself uses a fixed timeout and is not affected by that setting.) |
+| `unreachable` with `sign_in_not_supported_yet` | The tool is a [sign-in-only tool](#sign-in-only-tools). This release stores it but cannot sign in yet, so its test always reports this. Nothing is wrong with the configuration. |
 | Credential change didn't take effect | The running connector caches credentials in memory. Reload it after a change: `docker kill -s HUP mkonnect` (Docker) or `kubectl rollout restart deployment/mkonnect --namespace "$NAMESPACE"` (Kubernetes). See [Applying changes](#applying-changes). |
 | A credentialed tool is unreachable but a proxy is set | Requests that carry a **local credential** deliberately bypass ambient `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`, so the token goes straight to the tool rather than to a proxy. Ensure the connector has *direct* network access to the tool's host. (Unauthenticated `PLUGIN_<NAME>` requests still honor the ambient proxy settings.) |
 

@@ -236,8 +236,11 @@ func (c Credential) validateForm() error {
 	if err := ValidateSecretLength(c.Auth, c.Token); err != nil {
 		return err
 	}
-	if u, err := url.Parse(c.BaseURL); err != nil || u.Scheme != "https" || u.Host == "" {
+	if u, err := url.Parse(c.BaseURL); err != nil || u.Scheme != "https" || u.Hostname() == "" {
 		return errors.New("form authentication requires an https base_url")
+	}
+	if len(c.StripHeaders) > 0 || len(c.StripQueryParams) > 0 || c.UpstreamTimeout != "" {
+		return errors.New("strip_headers, strip_query_params and upstream_timeout apply only to forwarded requests; a form tool forwards none")
 	}
 	if c.Form == nil {
 		return errors.New("form authentication requires a sign-in recipe")

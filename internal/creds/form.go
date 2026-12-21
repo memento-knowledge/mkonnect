@@ -2,10 +2,12 @@
 package creds
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
-	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -130,6 +132,21 @@ func (r FormRecipe) TokenHeaderParts() (name, template string) {
 }
 
 // Validate checks the recipe. Errors name the field and the rule, never a value.
+// UnmarshalJSON decodes a recipe and refuses an unknown key. Recipes are often written by
+// hand into a mounted file, and a misspelt optional key (a sign-out path, a lifetime)
+// would otherwise be dropped silently and change how long sessions live.
+func (r *FormRecipe) UnmarshalJSON(data []byte) error {
+	type plain FormRecipe
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var out plain
+	if err := dec.Decode(&out); err != nil {
+		return errors.New("form recipe: " + strings.TrimPrefix(err.Error(), "json: "))
+	}
+	*r = FormRecipe(out)
+	return nil
+}
+
 func (r FormRecipe) Validate() error {
 	if err := r.validateLogin(); err != nil {
 		return err
@@ -156,10 +173,15 @@ func (r FormRecipe) validateLogin() error {
 	if len(r.HiddenFields) > 0 && r.LoginPagePath == "" {
 		return errors.New("hidden_fields requires login_page_path")
 	}
+	seen := map[string]bool{}
 	for _, f := range r.HiddenFields {
 		if !validFieldName(f) {
 			return errors.New("hidden_fields entries must be non-empty field names without spaces or control characters")
 		}
+		if seen[f] {
+			return errors.New("hidden_fields must not list a field twice")
+		}
+		seen[f] = true
 	}
 	if err := validateRecipePath("login_post_path", r.LoginPostPath, true, false); err != nil {
 		return err
@@ -174,6 +196,9 @@ func (r FormRecipe) validateLogin() error {
 	}
 	if r.UsernameField == r.PasswordField {
 		return errors.New("username_field and password_field must differ")
+	}
+	if seen[r.UsernameField] || seen[r.PasswordField] {
+		return errors.New("hidden_fields must not include username_field or password_field")
 	}
 	return nil
 }
@@ -193,16 +218,21 @@ func (r FormRecipe) validateCookieSession() error {
 	if len(r.SessionCookies) == 0 {
 		return errors.New("the cookie session kind requires session_cookies")
 	}
+	seen := map[string]bool{}
 	for _, c := range r.SessionCookies {
 		if !validToken(c) {
 			return errors.New("session_cookies entries must be valid cookie names")
 		}
+		if seen[c] {
+			return errors.New("session_cookies must not list a cookie twice")
+		}
+		seen[c] = true
 	}
 	if r.SignOutPath == "" {
 		return errors.New("the cookie session kind requires sign_out_path")
 	}
-	if r.TokenJSONField != "" || r.TokenStorage != "" || r.TokenStorageValue != "" || r.TokenHeader != "" {
-		return errors.New("token_* settings are only valid with the token session kind")
+	if r.TokenJSONField != "" || r.TokenStorage != "" || r.TokenStorageValue != "" || r.TokenHeader != "" || r.MaxTokenLife != "" {
+		return errors.New("token_* and max_token_life settings are only valid with the token session kind")
 	}
 	return nil
 }
@@ -223,6 +253,9 @@ func (r FormRecipe) validateTokenSession() error {
 	if key == "" || strings.ContainsFunc(key, isControlOrSpace) {
 		return errors.New("token_storage needs a key without spaces or control characters")
 	}
+	if area == TokenStorageCookie && !validToken(key) {
+		return errors.New("token_storage cookie:<name> needs a valid cookie name")
+	}
 	if r.TokenStorageValue != "" && strings.Count(r.TokenStorageValue, TokenPlaceholder) != 1 {
 		return fmt.Errorf("token_storage_value must contain %s exactly once", TokenPlaceholder)
 	}
@@ -240,29 +273,25 @@ func (r FormRecipe) validateTokenSession() error {
 }
 
 func (r FormRecipe) validateLifetimes() error {
-	maxSession := DefaultMaxSession
 	if r.MaxSession != "" {
 		d, err := time.ParseDuration(r.MaxSession)
 		if err != nil || d <= 0 || d > MaxMaxSession {
 			return errors.New(`max_session must be a duration with a unit (e.g. "60m"), above 0 and at most 4h`)
 		}
-		maxSession = d
 	}
 	if r.MaxTokenLife != "" {
 		d, err := time.ParseDuration(r.MaxTokenLife)
 		if err != nil || d <= 0 || d > MaxMaxTokenLife {
 			return errors.New(`max_token_life must be a duration with a unit (e.g. "8h"), above 0 and at most 24h`)
 		}
-		if d < maxSession {
-			return errors.New("max_token_life must not be shorter than max_session")
-		}
 	}
 	return nil
 }
 
 // validateRecipePath checks a recipe path: one leading slash, no "//" prefix (which a URL
-// parser reads as another host), no backslash, control character or fragment, and a query
-// only where allowQuery is set.
+// parser reads as another host), no backslash, percent sign, control character or
+// fragment, and a query only where allowQuery is set. Paths are taken literally, so a
+// percent sign (an escape) is refused rather than given an ambiguous meaning.
 func validateRecipePath(field, p string, required, allowQuery bool) error {
 	if p == "" {
 		if required {
@@ -273,8 +302,8 @@ func validateRecipePath(field, p string, required, allowQuery bool) error {
 	if !strings.HasPrefix(p, "/") || strings.HasPrefix(p, "//") {
 		return fmt.Errorf("%s must begin with a single /", field)
 	}
-	if strings.ContainsAny(p, "\\#") || strings.ContainsFunc(p, isControlOrSpace) {
-		return fmt.Errorf("%s must not contain a backslash, #, space or control character", field)
+	if strings.ContainsAny(p, "\\#%") || strings.ContainsFunc(p, isControlOrSpace) {
+		return fmt.Errorf("%s must not contain a backslash, #, %%, space or control character", field)
 	}
 	if strings.Contains(p, "?") && !allowQuery {
 		return fmt.Errorf("%s must not contain a query string", field)
@@ -282,17 +311,44 @@ func validateRecipePath(field, p string, required, allowQuery bool) error {
 	return nil
 }
 
-// validLoginHost accepts "host" or "host:port" with nothing else around it.
+// validLoginHost accepts "host" or "host:port": a DNS name or IPv4 literal of letters,
+// digits, dots and hyphens, or a bracketed IPv6 literal, and an optional port 1-65535.
 func validLoginHost(h string) bool {
-	if strings.ContainsAny(h, "/\\@?#") || strings.ContainsFunc(h, isControlOrSpace) {
+	host, port := h, ""
+	if strings.HasPrefix(h, "[") {
+		end := strings.Index(h, "]")
+		if end < 0 {
+			return false
+		}
+		host, port = h[1:end], strings.TrimPrefix(h[end+1:], ":")
+		if h[end+1:] != "" && !strings.HasPrefix(h[end+1:], ":") {
+			return false
+		}
+		if ip := net.ParseIP(host); ip == nil || ip.To4() != nil {
+			return false
+		}
+	} else {
+		if i := strings.LastIndex(h, ":"); i >= 0 {
+			host, port = h[:i], h[i+1:]
+		}
+		if !validHostName(host) {
+			return false
+		}
+	}
+	if port == "" {
+		return !strings.HasSuffix(h, ":")
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 1 && n <= 65535 && strconv.Itoa(n) == port
+}
+
+// validHostName accepts a non-empty name of ASCII letters, digits, dots and hyphens.
+func validHostName(h string) bool {
+	if h == "" {
 		return false
 	}
-	u, err := url.Parse("https://" + h)
-	if err != nil || u.Host != h || u.Hostname() == "" {
-		return false
-	}
-	if port := u.Port(); port != "" {
-		if _, err := net.LookupPort("tcp", port); err != nil {
+	for _, r := range h {
+		if !(r == '.' || r == '-' || (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')) {
 			return false
 		}
 	}

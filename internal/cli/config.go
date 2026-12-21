@@ -109,17 +109,17 @@ func runConfigSet(args []string, stdin io.Reader, w io.Writer) error {
 	switch *auth {
 	case "":
 		if *tokenStdin {
-			return errors.New("--token-stdin requires --auth bearer or --auth basic")
+			return errors.New("--token-stdin requires --auth bearer, basic or form")
 		}
 		if *username != "" {
-			return errors.New("--username requires --auth basic")
+			return errors.New("--username requires --auth basic or form")
 		}
 	case "bearer":
 		if !*tokenStdin {
 			return errors.New("--auth bearer requires --token-stdin")
 		}
 		if *username != "" {
-			return errors.New("--username is only valid with --auth basic")
+			return errors.New("--username is only valid with --auth basic or form")
 		}
 	case "basic":
 		if *username == "" {
@@ -199,6 +199,11 @@ func runConfigSet(args []string, stdin io.Reader, w io.Writer) error {
 		}
 		if existing.Form != nil && formRecipe == nil {
 			fmt.Fprintf(w, "Warning: cleared the previously configured sign-in recipe for %q; re-pass --auth form and its flags to keep it.\n", plugin)
+		}
+		if existing.Form != nil && formRecipe != nil {
+			for _, flagName := range droppedRecipeSettings(existing.Form, formRecipe) {
+				fmt.Fprintf(w, "Warning: cleared the previously configured %s for %q; re-pass --%s to keep it.\n", flagName, plugin, flagName)
+			}
 		}
 	}
 	if err := store.Set(plugin, creds.Credential{

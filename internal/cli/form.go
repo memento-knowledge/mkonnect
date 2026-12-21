@@ -125,12 +125,15 @@ func printFormRecipe(w io.Writer, prefix string, r *creds.FormRecipe) {
 	line("login", strings.TrimSpace(r.LoginFormat+" POST "+r.LoginPostPath))
 	line("login-page-path", r.LoginPagePath)
 	line("hidden-fields", strings.Join(r.HiddenFields, ", "))
+	line("username-field", r.UsernameField)
+	line("password-field", r.PasswordField)
 	line("login-host", r.LoginHost)
 	line("session-kind", r.SessionKind)
 	line("session-cookies", strings.Join(r.SessionCookies, ", "))
 	line("token-json-field", r.TokenJSONField)
 	line("token-storage", r.TokenStorage)
-	line("token-header", headerNameOnly(r.TokenHeader))
+	line("token-storage-value", r.TokenStorageValue)
+	line("token-header", r.TokenHeader)
 	line("signed-in-check-path", r.SignedInCheckPath)
 	line("sign-out-path", r.SignOutPath)
 	line("max-session", r.MaxSessionDuration().String())
@@ -140,8 +143,25 @@ func printFormRecipe(w io.Writer, prefix string, r *creds.FormRecipe) {
 	line("single-session", fmt.Sprint(r.IsSingleSession()))
 }
 
-// headerNameOnly shows a token header's name, not its template, to keep the listing short.
-func headerNameOnly(h string) string {
-	name, _, _ := strings.Cut(h, ":")
-	return strings.TrimSpace(name)
+// droppedRecipeSettings names the optional recipe settings that old had and new lacks.
+// `config set` replaces a whole entry, so a password rotation that omits one of them
+// would otherwise revert it unnoticed.
+func droppedRecipeSettings(old, new *creds.FormRecipe) []string {
+	var dropped []string
+	check := func(flagName, before, after string) {
+		if before != "" && after == "" {
+			dropped = append(dropped, flagName)
+		}
+	}
+	check("login-page-path", old.LoginPagePath, new.LoginPagePath)
+	check("hidden-fields", strings.Join(old.HiddenFields, ","), strings.Join(new.HiddenFields, ","))
+	check("login-host", old.LoginHost, new.LoginHost)
+	check("token-storage-value", old.TokenStorageValue, new.TokenStorageValue)
+	check("sign-out-path", old.SignOutPath, new.SignOutPath)
+	check("max-session", old.MaxSession, new.MaxSession)
+	check("max-token-life", old.MaxTokenLife, new.MaxTokenLife)
+	if old.SingleSession != nil && new.SingleSession == nil {
+		dropped = append(dropped, "single-session")
+	}
+	return dropped
 }
