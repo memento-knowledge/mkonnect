@@ -36,16 +36,19 @@ func extractHiddenFields(page string, names []string) (map[string]string, bool) 
 }
 
 // inputTags returns the attributes of every <input ...> start tag in page. Attribute
-// names are lower-cased; values are entity-decoded.
+// names are lower-cased; values are entity-decoded. The tag name is matched without
+// case on the page's own bytes: case-folding a copy of the page can change its length
+// (invalid UTF-8, or letters such as U+212A), so offsets into a folded copy are not
+// offsets into the page.
 func inputTags(page string) []map[string]string {
+	const open = "<input"
 	var tags []map[string]string
-	lower := strings.ToLower(page)
-	for i := 0; i < len(page); {
-		start := strings.Index(lower[i:], "<input")
-		if start < 0 {
-			break
+	for i := 0; i+len(open) <= len(page); {
+		if !strings.EqualFold(page[i:i+len(open)], open) {
+			i++
+			continue
 		}
-		pos := i + start + len("<input")
+		pos := i + len(open)
 		if pos < len(page) && !isTagSpace(page[pos]) && page[pos] != '/' && page[pos] != '>' {
 			i = pos
 			continue

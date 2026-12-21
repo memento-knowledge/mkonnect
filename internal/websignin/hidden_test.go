@@ -20,6 +20,9 @@ func TestExtractHiddenFields(t *testing.T) {
 		{"missing", `<input name="other" value="x">`, nil, false},
 		{"not an input tag", `<inputs name="csrf" value="x">`, nil, false},
 		{"unterminated", `<input name="csrf" value="x`, map[string]string{"csrf": "x"}, true},
+		{"Latin-1 bytes before the field", "<p>\xe9\xe9\xe9</p><input type=\"hidden\" name=\"csrf\" value=\"abc\">", map[string]string{"csrf": "abc"}, true},
+		{"letters whose lower case is longer", `<h1>GİRİŞ</h1><input type="hidden" name="csrf" value="abc">`, map[string]string{"csrf": "abc"}, true},
+		{"letters whose lower case is shorter", " x<INPUT \u212avalue='a'>x<input name=csrf value=k>", map[string]string{"csrf": "k"}, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -41,6 +44,9 @@ func FuzzExtractHiddenFields(f *testing.F) {
 		`<input<input name="csrf"`,
 		`<input name="csrf" value="&#x41;">`,
 		"<input\x00name=csrf>",
+		" x<INPUT \u212avalue='a'>x",
+		"<p>\xe9</p><input name=csrf value=a>",
+		"<h1>G\u0130R\u0130\u015e</h1><input name=csrf>",
 	} {
 		f.Add(seed)
 	}

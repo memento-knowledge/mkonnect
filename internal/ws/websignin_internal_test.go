@@ -276,3 +276,15 @@ func TestTestStatusMapping(t *testing.T) {
 		}
 	}
 }
+
+func TestTestConnectionIsSuspendedByTheCriticalPatchGate(t *testing.T) {
+	f := newWebFixture(t)
+	f.client.criticalPatchRequired.Store(true)
+	result := f.client.probePlugin(context.Background(), "webapp")
+	if result.Status != "unreachable" || result.Diagnostic != websignin.CodeCriticalPatchRequired {
+		t.Fatalf("got %+v", result)
+	}
+	if f.logins.Load() != 0 {
+		t.Fatal("a suspended connector must not post the password")
+	}
+}

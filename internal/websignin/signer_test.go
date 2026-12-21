@@ -576,3 +576,173 @@ func TestOriginGuardRefusesOtherOrigins(t *testing.T) {
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestParentDomainCookieFromTheLoginHostIsReturnedAsADomainCookie(t *testing.T) {
+	h := newHarness(t, map[string]http.HandlerFunc{
+		loginHostName: mux(map[string]http.HandlerFunc{
+			"/login": func(w http.ResponseWriter, r *http.Request) {
+				http.SetCookie(w, &http.Cookie{Name: "sid", Value: "s-1", Domain: "example.test", Path: "/"})
+				// A browser refuses a Domain that does not cover the host that set it.
+				http.SetCookie(w, &http.Cookie{Name: "sid", Value: "foreign", Domain: "other.test", Path: "/"})
+			},
+			"/logout": func(w http.ResponseWriter, _ *http.Request) {},
+		}),
+		appHost: mux(map[string]http.HandlerFunc{
+			"/account": func(w http.ResponseWriter, r *http.Request) {
+				if c, err := r.Cookie("sid"); err != nil || c.Value != "s-1" {
+					w.WriteHeader(http.StatusUnauthorized)
+				}
+			},
+		}),
+	})
+	cred := cookieCred(func(r *creds.FormRecipe) {
+		r.LoginPagePath, r.HiddenFields, r.LoginHost = "", nil, loginHostName
+	})
+	sess, err := signIn(h, cred)
+	if err != nil {
+		t.Fatalf("sign-in failed: %v", err)
+	}
+	if len(sess.Cookies) != 1 || sess.Cookies[0].Domain != ".example.test" || sess.Cookies[0].Value != "s-1" {
+		t.Fatalf("want one domain cookie for .example.test, got %+v", sess.Cookies)
+	}
+}
+
+func TestDomainMatchesAny(t *testing.T) {
+	hosts := []string{"app.example.test"}
+	for _, tc := range []struct {
+		domain   string
+		hostOnly bool
+		want     bool
+	}{
+		{"app.example.test", true, true},
+		{"example.test", false, true},
+		{"example.test", true, false}, // a host-only cookie of the parent is not sent to the child
+		{"test", false, false},        // a single-label parent is refused
+		{"other.example.test", false, false},
+	} {
+		if got := domainMatchesAny(tc.domain, tc.hostOnly, hosts); got != tc.want {
+			t.Errorf("%s host-only=%v: got %v, want %v", tc.domain, tc.hostOnly, got, tc.want)
+		}
+	}
+}
+
+func TestRecordingJarForgetsDeletedCookies(t *testing.T) {
+	jar := newRecordingJar(time.Now)
+	u, _ := url.Parse("https://app.example.test/")
+	jar.SetCookies(u, []*http.Cookie{{Name: "sid", Value: "s-1", Path: "/"}})
+	jar.SetCookies(u, []*http.Cookie{{Name: "sid", Value: "", Path: "/", MaxAge: -1}})
+	if got := jar.cookiesFor([]string{"sid"}, appHost); len(got) != 0 {
+		t.Fatalf("a deleted cookie must not be returned, got %+v", got)
+	}
+}
+
+func TestLoginPageFailureIsNeverACredentialRejection(t *testing.T) {
+	for status, want := range map[int]string{
+		http.StatusNotFound:           CodeSignInFormChanged,
+		http.StatusForbidden:          CodeSignInFormChanged,
+		http.StatusServiceUnavailable: CodeUpstreamError,
+	} {
+		h := newHarness(t, map[string]http.HandlerFunc{appHost: mux(map[string]http.HandlerFunc{
+			"/login": func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) },
+		})})
+		if _, err := signIn(h, cookieCred(nil)); err == nil || err.Code != want {
+			t.Errorf("login page %d: got %v, want %s", status, err, want)
+		}
+	}
+}
+
+func TestFailingLandingPageAfterAnAcceptedLoginIsNotARejection(t *testing.T) {
+	h := newHarness(t, map[string]http.HandlerFunc{appHost: mux(map[string]http.HandlerFunc{
+		"/login": func(w http.ResponseWriter, r *http.Request) {
+			http.SetCookie(w, &http.Cookie{Name: "sid", Value: "s-1", Path: "/"})
+			http.Redirect(w, r, "/home", http.StatusFound)
+		},
+		"/home": func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusForbidden) },
+		"/account": func(w http.ResponseWriter, r *http.Request) {
+			if c, err := r.Cookie("sid"); err != nil || c.Value != "s-1" {
+				w.WriteHeader(http.StatusUnauthorized)
+			}
+		},
+	})})
+	cred := cookieCred(func(r *creds.FormRecipe) { r.LoginPagePath, r.HiddenFields = "", nil })
+	if _, err := signIn(h, cred); err != nil {
+		t.Fatalf("the login was accepted; got %v", err)
+	}
+}
+
+func TestFailureDuringThePostLoginRedirectSignsOut(t *testing.T) {
+	var signedOut atomic.Int32
+	release := make(chan struct{})
+	h := newHarness(t, map[string]http.HandlerFunc{appHost: mux(map[string]http.HandlerFunc{
+		"/login": func(w http.ResponseWriter, r *http.Request) {
+			http.SetCookie(w, &http.Cookie{Name: "sid", Value: "s-1", Path: "/"})
+			http.Redirect(w, r, "/home", http.StatusFound)
+		},
+		"/home": func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+		},
+		"/logout": func(w http.ResponseWriter, r *http.Request) {
+			if c, err := r.Cookie("sid"); err == nil && c.Value == "s-1" {
+				signedOut.Add(1)
+			}
+		},
+	})})
+	t.Cleanup(func() { close(release) })
+	h.signer.now = time.Now
+	cred := cookieCred(func(r *creds.FormRecipe) { r.LoginPagePath, r.HiddenFields = "", nil })
+	_, err := h.signer.SignIn(context.Background(), cred, appHost, time.Hour, time.Now().Add(300*time.Millisecond))
+	if err == nil || err.Code != CodeSignInTimeout {
+		t.Fatalf("got %v, want sign_in_timeout", err)
+	}
+	if signedOut.Load() != 1 {
+		t.Fatal("the session set before the failure must be signed out")
+	}
+}
+
+func TestRedirectBetweenTheTwoOriginsIsFollowedAndCapped(t *testing.T) {
+	// The login page on the login host redirects to the page host: followed.
+	h := newHarness(t, map[string]http.HandlerFunc{
+		loginHostName: mux(map[string]http.HandlerFunc{
+			"/login": func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, "https://"+appHost+"/form", http.StatusTemporaryRedirect)
+			},
+		}),
+		appHost: mux(map[string]http.HandlerFunc{
+			"/form": func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, `<input name="other">`) },
+		}),
+	})
+	cred := cookieCred(func(r *creds.FormRecipe) { r.LoginHost = loginHostName })
+	if _, err := signIn(h, cred); err == nil || err.Code != CodeSignInFormChanged {
+		t.Fatalf("got %v, want sign_in_form_changed from the redirected page", err)
+	}
+	if got := h.requests(appHost); len(got) != 1 || got[0] != "GET /form" {
+		t.Fatalf("a redirect between the two origins must be followed, got %v", got)
+	}
+	loop := newHarness(t, map[string]http.HandlerFunc{appHost: mux(map[string]http.HandlerFunc{
+		"/api/login": func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "/api/login", http.StatusTemporaryRedirect)
+		},
+	})})
+	if _, err := signIn(loop, tokenCred(nil)); err == nil || err.Code != CodeUpstreamError {
+		t.Fatalf("a redirect loop must stop with upstream_error, got %v", err)
+	}
+	if got := loop.requests(appHost); len(got) != maxSignInRedirects {
+		t.Fatalf("the redirect cap must bound the requests, got %d", len(got))
+	}
+}
+
+func TestSignInTransportIgnoresTheEnvironmentProxy(t *testing.T) {
+	s := NewSigner("")
+	o, _ := originsFor(tokenCred(nil))
+	r, err := s.newRun(tokenCred(nil), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.close()
+	if r.transport.Proxy != nil {
+		t.Fatal("the password and session must never pass through an HTTP(S)_PROXY")
+	}
+}

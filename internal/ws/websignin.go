@@ -94,13 +94,14 @@ func (c *Client) handleWebSignIn(ctx context.Context, s gateway.Sender, msg prot
 	} else {
 		reply.SessionID = res.SessionID
 		reply.ExpiresAt = res.ExpiresAt.UTC().Format(time.RFC3339)
-		reply.Session = c.wireSession(msg.Tool, res.Session)
+		reply.Session = wireSession(res.Recipe, res.Session)
 	}
 	c.sendWebReply(ctx, s, reply)
 }
 
-// wireSession converts a session to the message shape a browser loads.
-func (c *Client) wireSession(tool string, sess *websignin.Session) *proto.WebSession {
+// wireSession converts a session to the message shape a browser loads, using the recipe
+// the session was made with.
+func wireSession(recipe creds.FormRecipe, sess *websignin.Session) *proto.WebSession {
 	if sess.Kind == creds.SessionKindCookie {
 		out := &proto.WebSession{Kind: creds.SessionKindCookie, Cookies: []proto.WebCookie{}}
 		for _, ck := range sess.Cookies {
@@ -108,14 +109,10 @@ func (c *Client) wireSession(tool string, sess *websignin.Session) *proto.WebSes
 		}
 		return out
 	}
-	cred, _ := c.credsStore.Get(tool)
-	area, key := "", ""
+	area, key := recipe.TokenStorageParts()
 	value := sess.Token
-	if cred.Form != nil {
-		area, key = cred.Form.TokenStorageParts()
-		if cred.Form.TokenStorageValue != "" {
-			value = strings.Replace(cred.Form.TokenStorageValue, creds.TokenPlaceholder, sess.Token, 1)
-		}
+	if recipe.TokenStorageValue != "" {
+		value = strings.Replace(recipe.TokenStorageValue, creds.TokenPlaceholder, sess.Token, 1)
 	}
 	return &proto.WebSession{Kind: creds.SessionKindToken, Storage: area, Key: key, Value: value}
 }
@@ -179,6 +176,12 @@ func (c *Client) probeSignInTool(ctx context.Context, key string) proto.TestResu
 	if c.webSignIn == nil {
 		result.Status = "unreachable"
 		result.Diagnostic = signInNotSupportedDiagnostic
+		return result
+	}
+	if c.criticalPatchRequired.Load() {
+		// Signing in posts the password: suspended like web_sign_in.
+		result.Status = "unreachable"
+		result.Diagnostic = websignin.CodeCriticalPatchRequired
 		return result
 	}
 	if c.webSignIn.IsBusy(key) {

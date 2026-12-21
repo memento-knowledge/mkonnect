@@ -595,7 +595,9 @@ start with a single `/` and are taken literally: no `%` escape, backslash, `#` o
   session is live is refused with `account_busy` and that session's expiry. A retry from the same
   owner gets the same session back.
 - **A refused password is not retried.** After `credential_rejected` the connector stops posting
-  the password, so it cannot lock the account, until the tool's credential changes.
+  the password, so it cannot lock the account, until the tool's credential changes or the
+  connector reloads its credentials (SIGHUP, or a restart). If the account was locked and is now
+  re-enabled with the same password, reload to try again.
 - **What survives a restart.** Session values stay in memory only. The owner and expiry of each
   session are kept in `WEB_SESSIONS_FILE` (default `web-sessions.json` beside `KEY_FILE`, on the
   data volume). After a restart the connector cannot sign those sessions out: their owner gets
@@ -767,7 +769,7 @@ See the [project README's Limits section](../README.md#limits) for the connector
 | `auth_failure` (401/403) | The tool rejected the credential. Re-check the token/username and re-run `connector config set` (or update the mounted Secret and restart the workload). For bearer tools, confirm the token has the needed scopes. |
 | `unreachable` | The connector couldn't open a connection to the base URL. Confirm the URL and port are correct and reachable from the connector's network location, and that DNS resolves. For Docker, remember that `localhost` is the connector container; see [Reaching a tool from Docker](#reaching-a-tool-from-docker). Diagnostics are intentionally coarse (no internal addresses are sent to the platform). |
 | `timeout` | The tool accepted the connection but didn't respond in time. Check the tool's health and any intermediate proxy. If the tool is simply slow (large commits, a slow self-managed instance), raise its request timeout — see [Tuning the upstream timeout](#tuning-the-upstream-timeout). (The **Test connection** probe itself uses a fixed timeout and is not affected by that setting.) |
-| `auth_failure` with `credential_rejected` on a [sign-in-only tool](#sign-in-only-tools) | The application refused the username or password. The connector does not post it again until the credential changes: correct it with `connector config set` and reload. |
+| `auth_failure` with `credential_rejected` on a [sign-in-only tool](#sign-in-only-tools) | The application refused the username or password. The connector does not post it again until the credentials are reloaded: correct it with `connector config set` (or re-enable the account) and reload. |
 | `unreachable` with `not_signed_in`, `sign_in_form_changed` or `token_not_found` | The recipe no longer matches the application's login: check the paths, field names and token field against the login request in your browser's developer tools. |
 | `unreachable` with `token_unbounded` | The token cannot be signed out and is not a JWT whose `exp` is within `--max-token-life`. Add `--sign-out-path`, or raise `--max-token-life` (at most `24h`). |
 | Credential change didn't take effect | The running connector caches credentials in memory. Reload it after a change: `docker kill -s HUP mkonnect` (Docker) or `kubectl rollout restart deployment/mkonnect --namespace "$NAMESPACE"` (Kubernetes). See [Applying changes](#applying-changes). |

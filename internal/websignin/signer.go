@@ -143,6 +143,9 @@ type run struct {
 	follow    *http.Client // follows redirects within the two origins (the login)
 	noFollow  *http.Client // never follows a redirect (the check, the sign-out)
 	now       func() time.Time
+	// loginStatus is the status of the login POST's own answer when it redirected (the
+	// first hop), so a failing landing page is not read as a refused password.
+	loginStatus int
 }
 
 func (s *Signer) newRun(cred creds.Credential, origins toolOrigins) (*run, *Error) {
@@ -181,6 +184,9 @@ func (r *run) checkRedirect(req *http.Request, via []*http.Request) error {
 	if !r.origins.allows(req.URL) {
 		return http.ErrUseLastResponse
 	}
+	if len(via) == 1 && req.Response != nil && via[0].Method == http.MethodPost {
+		r.loginStatus = req.Response.StatusCode
+	}
 	if len(via) >= maxSignInRedirects {
 		return errors.New("web sign-in: too many redirects")
 	}
@@ -195,6 +201,11 @@ func (r *run) signIn(ctx context.Context, maxSession time.Duration) (*Session, *
 	}
 	login, err := r.postLogin(ctx, hidden)
 	if err != nil {
+		if err.Code != CodeCredentialRejected {
+			// The application may have accepted the login before the failure (a stalled or
+			// failing landing page, a timeout): end any session it set.
+			r.signOutPartialCookieSession()
+		}
 		return nil, err
 	}
 	sess, err := r.extractSession(login)
@@ -260,7 +271,12 @@ func (r *run) hiddenFields(ctx context.Context) (map[string]string, *Error) {
 		return nil, err
 	}
 	if resp.status < 200 || resp.status > 299 {
-		return nil, statusError(resp.status)
+		// No password was sent yet: a missing or blocked login page is a changed form or an
+		// upstream failure, never a refused password.
+		if isRetryableStatus(resp.status) {
+			return nil, codeErr(CodeUpstreamError)
+		}
+		return nil, codeErr(CodeSignInFormChanged)
 	}
 	if len(r.recipe.HiddenFields) == 0 {
 		return nil, nil
@@ -283,12 +299,19 @@ func (r *run) postLogin(ctx context.Context, hidden map[string]string) (*respons
 	if r.recipe.LoginFormat == creds.LoginFormatJSON {
 		req.Header.Set("Accept", "application/json")
 	}
+	r.loginStatus = 0
 	resp, cerr := r.do(ctx, r.follow, req)
 	if cerr != nil {
 		return nil, cerr
 	}
-	if resp.status >= 400 {
-		return nil, statusError(resp.status)
+	// Judge the password by the login's own answer. When it redirected, a failing landing
+	// page says nothing about the password; the signed-in check decides.
+	status := resp.status
+	if r.loginStatus != 0 {
+		status = r.loginStatus
+	}
+	if status >= 400 {
+		return nil, statusError(status)
 	}
 	return resp, nil
 }
@@ -313,16 +336,22 @@ func (r *run) loginBody(hidden map[string]string) ([]byte, string, error) {
 	return []byte(form.Encode()), "application/x-www-form-urlencoded", nil
 }
 
-// statusError maps an HTTP status from the login page or the login to a code.
+// statusError maps the status of the login POST's own answer to a code.
 func statusError(status int) *Error {
 	switch {
-	case status == http.StatusTooManyRequests || status >= 500:
+	case isRetryableStatus(status):
 		return codeErr(CodeUpstreamError)
 	case status >= 400:
 		return codeErr(CodeCredentialRejected)
 	default:
 		return codeErr(CodeUpstreamError)
 	}
+}
+
+// isRetryableStatus reports a status that says the application is unavailable, not that
+// the request was wrong.
+func isRetryableStatus(status int) bool {
+	return status == http.StatusTooManyRequests || status >= 500
 }
 
 // extractSession keeps only what the recipe names from the login.
@@ -440,9 +469,9 @@ func (r *run) signOut(ctx context.Context, sess *Session) *Error {
 		return nil
 	}
 	target := r.origins.loginURL(r.recipe.SignOutPath)
-	for i := range sess.Cookies {
-		c := sess.Cookies[i]
-		r.jar.SetCookies(&url.URL{Scheme: target.Scheme, Host: c.Domain, Path: "/"}, []*http.Cookie{&c})
+	for _, c := range sess.Cookies {
+		u, ck := replayCookie(target.Scheme, c)
+		r.jar.SetCookies(u, []*http.Cookie{ck})
 	}
 	req, _ := http.NewRequest(http.MethodPost, target.String(), nil)
 	r.presentToken(req, sess)
@@ -454,6 +483,20 @@ func (r *run) signOut(ctx context.Context, sess *Session) *Error {
 		return codeErr(CodeUpstreamError)
 	}
 	return nil
+}
+
+// signOutPartialCookieSession ends a cookie session the application may have set before
+// a failure, when the jar holds any of the named cookies. A token cannot be signed out
+// without the token, which a failed login answer did not yield.
+func (r *run) signOutPartialCookieSession() {
+	if r.recipe.SessionKind != creds.SessionKindCookie || r.recipe.SignOutPath == "" {
+		return
+	}
+	cookies := r.jar.cookiesFor(r.recipe.SessionCookies, r.origins.page.host, r.origins.login.host)
+	if len(cookies) == 0 {
+		return
+	}
+	r.signOutAfterFailure(&Session{Kind: creds.SessionKindCookie, Cookies: cookies})
 }
 
 // signOutAfterFailure ends a session a failed sign-in created, under a fresh bounded

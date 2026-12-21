@@ -26,6 +26,9 @@ const (
 	TestOwner = "mkonnect:test-connection"
 	// sessionFileVersion is the version of the persisted session file.
 	sessionFileVersion = 1
+	// replyByMargin is kept free before reply_by so the reply can still reach the
+	// platform before it stops waiting.
+	replyByMargin = time.Second
 )
 
 // CredentialSource gives the current credential of a tool. *creds.Store satisfies it.
@@ -64,6 +67,8 @@ type SignInResult struct {
 	SessionID string
 	ExpiresAt time.Time
 	Session   *Session
+	// Recipe is the recipe the session was made with (where the page keeps a token).
+	Recipe creds.FormRecipe
 }
 
 // Table holds the sessions of every sign-in-only tool of this connector. It is
@@ -79,7 +84,11 @@ type Table struct {
 	mu       sync.Mutex
 	entries  map[entryKey]*entry
 	rejected map[string]creds.Credential // tool -> the credential the application refused
-	work     sync.WaitGroup              // timer and reload sign-outs
+	// work counts sign-ins and every sign-out run off the caller's goroutine (expiry,
+	// reload). Add is called only under mu while closing is false, so Shutdown's Wait,
+	// which follows setting closing under mu, never races an Add.
+	work    sync.WaitGroup
+	closing bool
 }
 
 // persistedEntry is one line of the session file: never a session value.
@@ -182,9 +191,20 @@ func (t *Table) SignIn(ctx context.Context, tool, host, owner string, maxSession
 	if !ok || !cred.IsSignInOnly() || cred.Form == nil {
 		return nil, codeErr(CodeToolNotConfigured)
 	}
+	origins, oerr := originsFor(cred)
+	if oerr != nil {
+		return nil, codeErr(CodeToolNotConfigured)
+	}
+	if !origins.sameHostName(host) {
+		return nil, codeErr(CodeHostMismatch)
+	}
 	res, e, err := t.reserve(tool, owner, cred, maxSession)
 	if res != nil || err != nil {
 		return res, err
+	}
+	defer t.work.Done()
+	if !deadline.IsZero() {
+		deadline = deadline.Add(-replyByMargin)
 	}
 	sess, serr := t.signer.SignIn(ctx, cred, host, maxSession, deadline)
 	if serr == nil && !deadline.IsZero() && t.now().After(deadline) {
@@ -196,7 +216,7 @@ func (t *Table) SignIn(ctx context.Context, tool, host, owner string, maxSession
 		t.release(e, cred, serr)
 		return nil, serr
 	}
-	return t.commit(e, cred, sess), nil
+	return t.commit(e, cred, sess)
 }
 
 // reserve answers from the table or reserves an entry for a new sign-in. It returns a
@@ -204,6 +224,9 @@ func (t *Table) SignIn(ctx context.Context, tool, host, owner string, maxSession
 func (t *Table) reserve(tool, owner string, cred creds.Credential, maxSession time.Duration) (*SignInResult, *entry, *Error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.closing {
+		return nil, nil, codeErr(CodeConnectorBusy)
+	}
 	if refused, ok := t.rejected[tool]; ok {
 		if reflect.DeepEqual(refused, cred) {
 			// The account's password was refused: posting it again risks locking the
@@ -213,7 +236,7 @@ func (t *Table) reserve(tool, owner string, cred creds.Credential, maxSession ti
 		delete(t.rejected, tool)
 	}
 	if e, ok := t.entries[entryKey{tool, owner}]; ok {
-		return t.existingLocked(e)
+		return t.existingLocked(e, maxSession)
 	}
 	if err := t.capacityLocked(tool, cred); err != nil {
 		return nil, nil, err
@@ -234,14 +257,20 @@ func (t *Table) reserve(tool, owner string, cred creds.Credential, maxSession ti
 		slog.Error("web sign-in refused: session file not written", "tool", tool, "err", err)
 		return nil, nil, codeErr(CodeUpstreamError)
 	}
+	t.work.Add(1)
 	return nil, e, nil
 }
 
-// existingLocked answers a sign-in from an owner that already has an entry.
-func (t *Table) existingLocked(e *entry) (*SignInResult, *entry, *Error) {
+// existingLocked answers a sign-in from an owner that already has an entry. A live
+// session is returned with the earlier of its own expiry and this request's bound.
+func (t *Table) existingLocked(e *entry, maxSession time.Duration) (*SignInResult, *entry, *Error) {
 	switch e.state {
 	case stateLive:
-		return &SignInResult{SessionID: e.sessionID, ExpiresAt: e.expiresAt, Session: e.sess}, nil, nil
+		expires := e.expiresAt
+		if bound := t.now().Add(maxSession); maxSession > 0 && bound.Before(expires) {
+			expires = bound
+		}
+		return &SignInResult{SessionID: e.sessionID, ExpiresAt: expires, Session: e.sess, Recipe: *e.cred.Form}, nil, nil
 	case stateLost:
 		return nil, nil, &Error{Code: CodeSessionLost, ExpiresAt: e.expiresAt}
 	default:
@@ -287,9 +316,17 @@ func (t *Table) release(e *entry, cred creds.Credential, err *Error) {
 	}
 }
 
-// commit makes a reserved entry live.
-func (t *Table) commit(e *entry, cred creds.Credential, sess *Session) *SignInResult {
+// commit makes a reserved entry live, unless shutdown began or the tool's credential
+// changed during the sign-in: then the new session is signed out at once.
+func (t *Table) commit(e *entry, cred creds.Credential, sess *Session) (*SignInResult, *Error) {
 	t.mu.Lock()
+	current, ok := t.creds.Get(e.tool)
+	if t.closing || !ok || !reflect.DeepEqual(current, cred) {
+		t.mu.Unlock()
+		t.signOutDetached(cred, sess)
+		t.release(e, cred, codeErr(CodeUpstreamError))
+		return nil, codeErr(CodeUpstreamError)
+	}
 	defer t.mu.Unlock()
 	e.state = stateLive
 	e.sess = sess
@@ -300,7 +337,7 @@ func (t *Table) commit(e *entry, cred creds.Credential, sess *Session) *SignInRe
 		slog.Warn("web session file not updated", "tool", e.tool, "err", err)
 	}
 	slog.Info("web sign-in", "tool", e.tool, "owner", e.owner, "session_id", e.sessionID, "expires_at", e.expiresAt.UTC().Format(time.RFC3339))
-	return &SignInResult{SessionID: e.sessionID, ExpiresAt: e.expiresAt, Session: sess}
+	return &SignInResult{SessionID: e.sessionID, ExpiresAt: e.expiresAt, Session: sess, Recipe: *cred.Form}, nil
 }
 
 // armTimer ends e at its expiry. The caller holds t.mu, or owns e exclusively.
@@ -316,17 +353,20 @@ func (t *Table) armTimer(e *entry) {
 func (t *Table) expire(tool, owner, sessionID string) {
 	t.mu.Lock()
 	e, ok := t.entries[entryKey{tool, owner}]
-	if !ok || e.sessionID != sessionID || e.state == stateSigningIn || e.state == stateSigningOut {
+	if t.closing || !ok || e.sessionID != sessionID || e.state == stateSigningIn || e.state == stateSigningOut {
 		t.mu.Unlock()
 		return
 	}
 	live := e.state == stateLive
 	e.state = stateSigningOut
+	t.work.Add(1)
 	t.mu.Unlock()
+	defer t.work.Done()
+	signedOut := false
 	if live {
-		t.remoteSignOut(e.cred, e.sess)
+		signedOut = t.remoteSignOut(e.cred, e.sess) == nil
 	}
-	t.drop(e)
+	t.drop(e, signedOut)
 }
 
 // SignOut ends a session by session id or, when sessionID is empty, by owner. A session
@@ -358,7 +398,7 @@ func (t *Table) SignOut(tool, sessionID, owner string) *Error {
 		t.mu.Unlock()
 		return codeErr(CodeUpstreamError)
 	}
-	t.drop(e)
+	t.drop(e, true)
 	return nil
 }
 
@@ -374,8 +414,9 @@ func (t *Table) findLocked(tool, sessionID, owner string) *entry {
 	return nil
 }
 
-// drop removes e and records the change.
-func (t *Table) drop(e *entry) {
+// drop removes e and records the change. signedOut says whether the application's
+// session was ended, for the log.
+func (t *Table) drop(e *entry, signedOut bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if cur := t.entries[entryKey{e.tool, e.owner}]; cur == e {
@@ -387,7 +428,7 @@ func (t *Table) drop(e *entry) {
 	if err := t.persistLocked(); err != nil {
 		slog.Warn("web session file not updated", "tool", e.tool, "err", err)
 	}
-	slog.Info("web sign-out", "tool", e.tool, "owner", e.owner, "session_id", e.sessionID)
+	slog.Info("web session ended", "tool", e.tool, "owner", e.owner, "session_id", e.sessionID, "signed_out", signedOut)
 }
 
 // remoteSignOut signs out with the credential the session was made with, under a fresh
@@ -411,6 +452,13 @@ func (t *Table) signOutDetached(cred creds.Credential, sess *Session) {
 func (t *Table) Reload() {
 	current := t.creds.List()
 	t.mu.Lock()
+	// A reload is the operator's signal that the account may work again (for example
+	// re-enabled with the same password): try the password once more.
+	clear(t.rejected)
+	if t.closing {
+		t.mu.Unlock()
+		return
+	}
 	var stale []*entry
 	for _, e := range t.entries {
 		if e.state != stateLive {
@@ -422,14 +470,13 @@ func (t *Table) Reload() {
 		e.state = stateSigningOut
 		e.timer.Stop()
 		stale = append(stale, e)
+		t.work.Add(1)
 	}
 	t.mu.Unlock()
 	for _, e := range stale {
-		t.work.Add(1)
 		go func(e *entry) {
 			defer t.work.Done()
-			t.remoteSignOut(e.cred, e.sess)
-			t.drop(e)
+			t.drop(e, t.remoteSignOut(e.cred, e.sess) == nil)
 		}(e)
 	}
 }
@@ -438,6 +485,7 @@ func (t *Table) Reload() {
 // in the file so that the next start still refuses other owners.
 func (t *Table) Shutdown(timeout time.Duration) {
 	t.mu.Lock()
+	t.closing = true
 	var live []*entry
 	for _, e := range t.entries {
 		if e.timer != nil {
@@ -456,8 +504,7 @@ func (t *Table) Shutdown(timeout time.Duration) {
 			wg.Add(1)
 			go func(e *entry) {
 				defer wg.Done()
-				t.remoteSignOut(e.cred, e.sess)
-				t.drop(e)
+				t.drop(e, t.remoteSignOut(e.cred, e.sess) == nil)
 			}(e)
 		}
 		wg.Wait()

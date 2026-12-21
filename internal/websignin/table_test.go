@@ -47,21 +47,28 @@ func (f *fakeSource) set(name string, c creds.Credential) {
 // tableFixture is an application that issues a fresh JWT per login and counts logins
 // and sign-outs.
 type tableFixture struct {
-	h        *harness
-	table    *Table
-	source   *fakeSource
-	path     string
-	logins   atomic.Int32
-	signOuts atomic.Int32
-	reject   atomic.Bool
+	h            *harness
+	table        *Table
+	source       *fakeSource
+	path         string
+	logins       atomic.Int32
+	signOuts     atomic.Int32
+	reject       atomic.Bool
+	failSignOut  atomic.Bool
+	loginStarted chan struct{}
+	loginRelease chan struct{}
 }
 
 func newTableFixture(t *testing.T, recipe func(*creds.FormRecipe)) *tableFixture {
 	t.Helper()
-	f := &tableFixture{}
+	f := &tableFixture{loginStarted: make(chan struct{}, 16)}
 	f.h = newHarness(t, map[string]http.HandlerFunc{appHost: mux(map[string]http.HandlerFunc{
 		"/api/login": func(w http.ResponseWriter, r *http.Request) {
 			f.logins.Add(1)
+			f.loginStarted <- struct{}{}
+			if f.loginRelease != nil {
+				<-f.loginRelease
+			}
 			if f.reject.Load() {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
@@ -73,7 +80,13 @@ func newTableFixture(t *testing.T, recipe func(*creds.FormRecipe)) *tableFixture
 				w.WriteHeader(http.StatusUnauthorized)
 			}
 		},
-		"/api/logout": func(w http.ResponseWriter, _ *http.Request) { f.signOuts.Add(1) },
+		"/api/logout": func(w http.ResponseWriter, _ *http.Request) {
+			if f.failSignOut.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			f.signOuts.Add(1)
+		},
 	})})
 	f.h.signer.now = time.Now
 	f.source = &fakeSource{m: map[string]creds.Credential{"webapp": tokenCred(recipe)}}
@@ -333,5 +346,151 @@ func TestValidID(t *testing.T) {
 		if ValidID(s) != want {
 			t.Errorf("ValidID(%q) = %v, want %v", s, !want, want)
 		}
+	}
+}
+
+func TestTableInFlightSignInMakesOthersWait(t *testing.T) {
+	f := newTableFixture(t, nil)
+	f.loginRelease = make(chan struct{})
+	done := make(chan *Error, 1)
+	go func() {
+		_, err := f.signIn("run-1")
+		done <- err
+	}()
+	<-f.loginStarted
+	for _, owner := range []string{"run-1", "run-2"} {
+		if _, err := f.signIn(owner); err == nil || err.Code != CodeAccountBusy {
+			t.Errorf("%s during a sign-in: got %v, want account_busy", owner, err)
+		}
+	}
+	if err := f.table.SignOut("webapp", "", "run-1"); err == nil || err.Code != CodeAccountBusy {
+		t.Errorf("sign-out during a sign-in: got %v, want account_busy", err)
+	}
+	close(f.loginRelease)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if f.logins.Load() != 1 {
+		t.Fatalf("only one login may be posted, got %d", f.logins.Load())
+	}
+}
+
+func TestTableLateSignInIsSignedOut(t *testing.T) {
+	f := newTableFixture(t, nil)
+	var calls atomic.Int32
+	f.table.now = func() time.Time {
+		// The reservation sees the present; the check after the sign-in sees the future.
+		if calls.Add(1) == 1 {
+			return time.Now()
+		}
+		return time.Now().Add(time.Hour)
+	}
+	_, err := f.table.SignIn(context.Background(), "webapp", appHost, "run-1", time.Hour, time.Now().Add(10*time.Second))
+	if err == nil || err.Code != CodeSignInTimeout {
+		t.Fatalf("got %v, want sign_in_timeout", err)
+	}
+	if f.signOuts.Load() != 1 || f.table.IsBusy("webapp") {
+		t.Fatal("a sign-in that finished late must be signed out and dropped")
+	}
+}
+
+func TestTableFailedRemoteSignOutKeepsTheEntry(t *testing.T) {
+	f := newTableFixture(t, nil)
+	res, err := f.signIn("run-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.failSignOut.Store(true)
+	if err := f.table.SignOut("webapp", res.SessionID, ""); err == nil || err.Code != CodeUpstreamError {
+		t.Fatalf("got %v, want upstream_error", err)
+	}
+	if !f.table.IsBusy("webapp") {
+		t.Fatal("the entry must stay for the expiry timer")
+	}
+	f.failSignOut.Store(false)
+	if err := f.table.SignOut("webapp", res.SessionID, ""); err != nil || f.table.IsBusy("webapp") {
+		t.Fatalf("a later sign-out must succeed and drop it: %v", err)
+	}
+}
+
+func TestTableRefusesWhenTheSessionFileCannotBeWritten(t *testing.T) {
+	f := newTableFixture(t, nil)
+	dir := filepath.Dir(f.path)
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	if _, err := f.signIn("run-1"); err == nil || err.Code != CodeUpstreamError {
+		t.Fatalf("got %v, want upstream_error", err)
+	}
+	if f.logins.Load() != 0 {
+		t.Fatal("no password may be posted without the reservation on disk")
+	}
+}
+
+func TestTableShutdownSignsOutAndRefusesNewSignIns(t *testing.T) {
+	f := newTableFixture(t, nil)
+	if _, err := f.signIn("run-1"); err != nil {
+		t.Fatal(err)
+	}
+	f.table.Shutdown(5 * time.Second)
+	if f.signOuts.Load() != 1 || f.table.IsBusy("webapp") {
+		t.Fatal("shutdown must sign out live sessions")
+	}
+	if _, err := f.signIn("run-2"); err == nil || err.Code != CodeConnectorBusy {
+		t.Fatalf("got %v, want connector_busy after shutdown", err)
+	}
+}
+
+func TestTableShutdownSignsOutASignInStillRunning(t *testing.T) {
+	f := newTableFixture(t, nil)
+	f.loginRelease = make(chan struct{})
+	done := make(chan *Error, 1)
+	go func() {
+		_, err := f.signIn("run-1")
+		done <- err
+	}()
+	<-f.loginStarted
+	go func() {
+		time.Sleep(100 * time.Millisecond)
+		close(f.loginRelease)
+	}()
+	f.table.Shutdown(5 * time.Second)
+	if err := <-done; err == nil {
+		t.Fatal("a sign-in that ends during shutdown must not be handed out")
+	}
+	if f.signOuts.Load() != 1 || f.table.IsBusy("webapp") {
+		t.Fatal("it must be signed out")
+	}
+}
+
+func TestTableReloadLiftsTheRejectionGuard(t *testing.T) {
+	f := newTableFixture(t, nil)
+	f.reject.Store(true)
+	if _, err := f.signIn("run-1"); err == nil || err.Code != CodeCredentialRejected {
+		t.Fatalf("got %v", err)
+	}
+	f.reject.Store(false)
+	f.table.Reload()
+	if _, err := f.signIn("run-1"); err != nil {
+		t.Fatalf("after a reload the password is tried again: %v", err)
+	}
+}
+
+func TestTableReusedSessionChecksHostAndBound(t *testing.T) {
+	f := newTableFixture(t, nil)
+	first, err := f.signIn("run-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.table.SignIn(context.Background(), "webapp", otherHost, "run-1", time.Hour, time.Time{}); err == nil || err.Code != CodeHostMismatch {
+		t.Fatalf("got %v, want host_mismatch", err)
+	}
+	again, err := f.table.SignIn(context.Background(), "webapp", appHost, "run-1", time.Minute, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !again.ExpiresAt.Before(first.ExpiresAt) || time.Until(again.ExpiresAt) > time.Minute {
+		t.Fatal("a reused session must report the smaller bound")
 	}
 }

@@ -91,8 +91,8 @@ A `web_sign_in` or `web_sign_out` whose `tool` or `owner` is malformed is droppe
 
 | Code | Meaning |
 |---|---|
-| `credential_rejected` | The application refused the username or password (or refused it earlier, and the credential has not changed since). |
-| `sign_in_form_changed` | A hidden field the recipe names is missing from the login page, or appears twice with different values. |
+| `credential_rejected` | The login request itself was refused (`4xx` other than `429`), or it was refused earlier and the credential has not changed and been reloaded since. A failing login page or post-login landing page is never this code. |
+| `sign_in_form_changed` | The login page answered `4xx`, or a hidden field the recipe names is missing from it or appears twice with different values. |
 | `second_factor_required` | The login asks for a second factor. |
 | `not_signed_in` | The signed-in check did not answer `2xx`, a named cookie was not set, or the JWT had already expired. |
 | `host_mismatch` | `host` is not the tool's base URL host. |
@@ -100,13 +100,13 @@ A `web_sign_in` or `web_sign_out` whose `tool` or `owner` is malformed is droppe
 | `token_not_found` | The login answer has no string at `--token-json-field`. |
 | `token_unbounded` | No sign-out path, and the token is not a JWT whose `exp` is within `--max-token-life`. |
 | `account_busy` | Another owner's session is live (single-session), the same owner's sign-in is still running, or the tool has 8 sessions. |
-| `sign_in_timeout` | The sign-in ran past its 15 s budget or `reply_by`; any session it made was signed out. |
+| `sign_in_timeout` | The sign-in ran past its 15 s budget or one second before `reply_by`. A cookie session the application had already set is signed out; a token the connector never received cannot be. |
 | `expired` | `reply_by` is missing, unparseable or past, or `max_seconds` is not above 0. |
 | `upstream_unreachable` | The application could not be reached. |
-| `upstream_error` | Any other transport failure, an answer of `429` or `5xx`, an oversized answer, a failed sign-out, or a session file that could not be written. |
+| `upstream_error` | Any other transport failure, an answer of `429` or `5xx`, an oversized answer, a failed sign-out, a session file that could not be written, or a sign-in that ended while the tool's credential was changed. |
 | `tool_not_configured` | No sign-in-only tool of that name on this connector. |
 | `session_lost` | The connector restarted, so it no longer holds this owner's session values; the kept entry ends at `expires_at`. |
-| `connector_busy` | Both sign-in slots are in use. |
+| `connector_busy` | Both sign-in slots are in use, or the connector is shutting down. |
 | `critical_patch_required` | The connector has suspended sign-ins pending a critical security update. |
 
 ### Request paths
