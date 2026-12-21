@@ -76,6 +76,39 @@ The status code on a synthesised response is kept for backward compatibility and
 
 Connector responses produced outside the request-forwarding path — the backpressure `429` and lifecycle responses such as the suspension `503` — are not marked yet.
 
+### Web sign-in messages
+
+A [sign-in-only tool](docs/setup.md#sign-in-only-tools) answers two message pairs instead of `http_request`. Each reply echoes `request_id` and `responder_id` verbatim, as `http_response` does.
+
+| Message | Fields |
+|---|---|
+| `web_sign_in` | `request_id`, `responder_id`, `tool`, `host` (the page host; it must be the tool's base URL host), `owner` (1 to 200 characters of `[A-Za-z0-9._-]`), `max_seconds` (above 0), `reply_by` (RFC 3339, required) |
+| `web_sign_in_result` | `request_id`, `responder_id`, then either `session_id`, `expires_at` and `session`, or `error`. `session` is `{"kind":"cookie","cookies":[...]}` (Playwright `storageState` cookies) or `{"kind":"token","storage":"local"\|"session"\|"cookie","key":...,"value":...}`. `account_busy` and `session_lost` also carry `expires_at`. |
+| `web_sign_out` | `request_id`, `responder_id`, `tool`, and `session_id` or `owner` |
+| `web_sign_out_result` | `request_id`, `responder_id`, `ok`, and `error` when `ok` is false. Signing out a session the connector does not hold is `ok`. |
+
+A `web_sign_in` or `web_sign_out` whose `tool` or `owner` is malformed is dropped without a reply. Error codes are plain strings, with no reflected content:
+
+| Code | Meaning |
+|---|---|
+| `credential_rejected` | The login request itself was refused (`4xx` other than `429`), or it was refused earlier and the credential has not changed and been reloaded since. A failing login page or post-login landing page is never this code. |
+| `sign_in_form_changed` | The login page answered `4xx`, or a hidden field the recipe names is missing from it or appears twice with different values. |
+| `second_factor_required` | The login asks for a second factor. |
+| `not_signed_in` | The signed-in check did not answer `2xx`, a named cookie was not set, or the JWT had already expired. |
+| `host_mismatch` | `host` is not the tool's base URL host. |
+| `credential_reflected` | A cookie or token contains the password (plain, URL-encoded, base64 or inside a JWT). |
+| `token_not_found` | The login answer has no string at `--token-json-field`. |
+| `token_unbounded` | No sign-out path, and the token is not a JWT whose `exp` is within `--max-token-life`. |
+| `account_busy` | Another owner's session is live (single-session), the same owner's sign-in is still running, or the tool has 8 sessions. |
+| `sign_in_timeout` | The sign-in ran past its 15 s budget or one second before `reply_by`. A cookie session the application had already set is signed out; a token the connector never received cannot be. |
+| `expired` | `reply_by` is missing, unparseable or past, or `max_seconds` is not above 0. |
+| `upstream_unreachable` | The application could not be reached. |
+| `upstream_error` | Any other transport failure, an answer of `429` or `5xx`, an oversized answer, a failed sign-out, a session file that could not be written, or a sign-in that ended while the tool's credential was changed. |
+| `tool_not_configured` | No sign-in-only tool of that name on this connector. |
+| `session_lost` | The connector restarted, so it no longer holds this owner's session values; the kept entry ends at `expires_at`. |
+| `connector_busy` | Both sign-in slots are in use, or the connector is shutting down. |
+| `critical_patch_required` | The connector has suspended sign-ins pending a critical security update. |
+
 ### Request paths
 
 The request `path` is forwarded with its percent-encoding **preserved**, so the request-target the upstream receives is the one the platform sent (after any base-URL path prefix is prepended) — provided it round-trips cleanly (see the fallback below). A single `%2F` reaches the upstream as `%2F`, not as a decoded `/`.
@@ -105,6 +138,7 @@ Runtime configuration comes from environment variables (internal-tool credential
 | `KEY_FILE` | no | Path to the ML-DSA-65 private key file. Defaults to `~/.mkonnect/key`. |
 | `PROTOCOL_VERSION` | no | Wire protocol version to negotiate. Defaults to `v1`. |
 | `CREDS_FILE` | no | Path to the local credential store written by `connector config set`. Defaults to `/data/credentials.json`. |
+| `WEB_SESSIONS_FILE` | no | Where the connector keeps the owner and expiry of each web sign-in session (never a session value), so that a restart still refuses other owners until those sessions expire. Defaults to `web-sessions.json` in the directory of `KEY_FILE`, which is the data volume; it must be writable. A file that cannot be parsed stops the connector at startup. See [Sign-in-only tools](docs/setup.md#sign-in-only-tools). |
 | `PLUGIN_<NAME>` | no | Base URL of an internal service to expose as plugin `<name>` (lowercased), e.g. `PLUGIN_JENKINS=http://jenkins.internal:8080`. Must be an absolute `http://` or `https://` URL. Use this for endpoints that need no local credential; for endpoints requiring a token, use `connector config set` instead (see below). |
 | `ALLOW_INSECURE_GATEWAY` | no | Local development escape hatch. Setting this to `true` permits `ws://` only when `GATEWAY_URL` targets `localhost` or a loopback IP address. Never enable it in production. |
 

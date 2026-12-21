@@ -27,6 +27,11 @@ type Config struct {
 	// from the file named by REGISTRATION_TOKEN_FILE, which takes precedence.
 	RegistrationToken string
 
+	// WebSessionsFile is where the owners and expiries of web sign-in sessions are kept
+	// (never their values). WEB_SESSIONS_FILE; default web-sessions.json beside KeyFile,
+	// on the data volume rather than a read-only credentials mount.
+	WebSessionsFile string
+
 	// KeyFile is the path to the ML-DSA key store file.
 	// Defaults to ~/.mkonnect/key.
 	KeyFile string
@@ -77,6 +82,7 @@ func Load() (*Config, error) {
 		KeyFile:         os.Getenv("KEY_FILE"),
 		ProtocolVersion: os.Getenv("PROTOCOL_VERSION"),
 		CABundle:        os.Getenv("CA_BUNDLE"),
+		WebSessionsFile: os.Getenv("WEB_SESSIONS_FILE"),
 	}
 
 	gatewayURL, err := ParseGatewayURL(cfg.GatewayURL)
@@ -96,6 +102,10 @@ func Load() (*Config, error) {
 			return nil, fmt.Errorf("resolving home dir for KEY_FILE default: %w", err)
 		}
 		cfg.KeyFile = filepath.Join(home, ".mkonnect", "key")
+	}
+
+	if cfg.WebSessionsFile == "" {
+		cfg.WebSessionsFile = filepath.Join(filepath.Dir(cfg.KeyFile), "web-sessions.json")
 	}
 
 	if cfg.ProtocolVersion == "" {

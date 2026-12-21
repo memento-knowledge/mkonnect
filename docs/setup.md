@@ -516,10 +516,6 @@ the Jenkins API token is the `token` and is sent as the password.
 
 ## Sign-in-only tools
 
-> **Status:** this release stores and validates sign-in-only tools, refuses to forward requests to
-> them, and reports them to the platform. Signing in (`web_sign_in` / `web_sign_out`) arrives in the
-> next release; until then, **Test** in the portal reports `sign_in_not_supported_yet`.
-
 Some checks need a web application **signed in** as a service account: for example, a browser
 check that reads pages only that account can see. A sign-in-only tool keeps that account's
 password on the connector, with a recipe for signing in. When the platform asks, the connector
@@ -586,6 +582,36 @@ Paths are absolute from the origin root: the base URL's own path does not prefix
 start with a single `/` and are taken literally: no `%` escape, backslash, `#` or space. Only
 `--signed-in-check-path` may carry a query string. `--strip-headers`, `--strip-query-params` and
 `--upstream-timeout` are refused on a sign-in-only tool, because it forwards no request.
+
+### Sessions
+
+- **What is returned.** A cookie session returns only the cookies named in `--session-cookies`, set
+  by the tool's own hosts, with their attributes. A token session returns the one token and where
+  the page keeps it. No other part of any answer is kept, and a session that contains the password
+  (plain, URL-encoded or base64) is refused (`credential_reflected`).
+- **How long.** A session ends at the earliest of the platform's limit, `--max-session` and, for a
+  JWT, its `exp`. At that time the connector signs it out (when there is a sign-out path).
+- **One at a time.** With `--single-session` (the default), a sign-in from another owner while a
+  session is live is refused with `account_busy` and that session's expiry. A retry from the same
+  owner gets the same session back, ending at the earlier of its expiry and the new request's limit.
+- **A failed sign-out.** If the application does not accept the sign-out (on a reload, at
+  shutdown, or at expiry), the session is kept on record until its expiry, so no other owner gets
+  the account while the application may still hold it. Its owner gets `session_lost`. At the
+  expiry the connector tries the sign-out once more, unless it restarted in between.
+- **A refused password is not retried.** After `credential_rejected` the connector stops posting
+  the password, so it cannot lock the account, until the tool's credential changes or the
+  connector reloads its credentials (SIGHUP, or a restart). If the account was locked and is now
+  re-enabled with the same password, reload to try again.
+- **What survives a restart.** Session values stay in memory only. The owner and expiry of each
+  session are kept in `WEB_SESSIONS_FILE` (default `web-sessions.json` beside `KEY_FILE`, on the
+  data volume). After a restart the connector cannot sign those sessions out: their owner gets
+  `session_lost`, other owners `account_busy`, until the kept expiry passes. Do not delete the file
+  to clear this: a single-session account could then be signed in twice.
+- **Configuration changes.** After a SIGHUP reload, a live session whose tool was removed or changed
+  is signed out. At shutdown the connector signs out its live sessions (best effort, 5 seconds).
+- **Test connection.** It signs in and out once, with a session of at most one minute. If the
+  sign-out fails (for example a wrong `--sign-out-path`) the test reports `unreachable` with
+  `upstream_error`, and the account stays held for that minute at most.
 
 `config set` replaces the whole entry. When you rotate the password, pass every recipe flag
 again; the command warns about each optional setting (for example `--sign-out-path` or
@@ -695,9 +721,11 @@ card) in the Memento portal:
   `connected`. The test therefore shows that the base URL answers, not that the credential is
   right: a tool that answers its base URL without asking for a credential, or redirects it to a
   sign-in page, reads `connected` even with a wrong token.
-- A [sign-in-only tool](#sign-in-only-tools) is not probed with `HEAD`. In this release its test
-  sends no request and reports `unreachable` with the diagnostic `sign_in_not_supported_yet`, so
-  the tool shows **configured (error)** even when it is set up correctly.
+- A [sign-in-only tool](#sign-in-only-tools) is not probed with `HEAD`. Its test signs in, checks the
+  session and signs out. It reports `connected`, `auth_failure` (`credential_rejected`,
+  `second_factor_required`), `timeout` (`sign_in_timeout`) or `unreachable` with the sign-in error
+  code as the diagnostic. While a session is live the test does not sign in: it reports `connected`
+  with the diagnostic `account_busy` and leaves the tool's status unchanged.
 
 ## Tuning the upstream timeout
 
@@ -748,7 +776,9 @@ See the [project README's Limits section](../README.md#limits) for the connector
 | `auth_failure` (401/403) | The tool rejected the credential. Re-check the token/username and re-run `connector config set` (or update the mounted Secret and restart the workload). For bearer tools, confirm the token has the needed scopes. |
 | `unreachable` | The connector couldn't open a connection to the base URL. Confirm the URL and port are correct and reachable from the connector's network location, and that DNS resolves. For Docker, remember that `localhost` is the connector container; see [Reaching a tool from Docker](#reaching-a-tool-from-docker). Diagnostics are intentionally coarse (no internal addresses are sent to the platform). |
 | `timeout` | The tool accepted the connection but didn't respond in time. Check the tool's health and any intermediate proxy. If the tool is simply slow (large commits, a slow self-managed instance), raise its request timeout — see [Tuning the upstream timeout](#tuning-the-upstream-timeout). (The **Test connection** probe itself uses a fixed timeout and is not affected by that setting.) |
-| `unreachable` with `sign_in_not_supported_yet` | The tool is a [sign-in-only tool](#sign-in-only-tools). This release stores it but cannot sign in yet, so its test always reports this. Nothing is wrong with the configuration. |
+| `auth_failure` with `credential_rejected` on a [sign-in-only tool](#sign-in-only-tools) | The application refused the username or password. The connector does not post it again until the credentials are reloaded: correct it with `connector config set` (or re-enable the account) and reload. |
+| `unreachable` with `not_signed_in`, `sign_in_form_changed` or `token_not_found` | The recipe no longer matches the application's login: check the paths, field names and token field against the login request in your browser's developer tools. |
+| `unreachable` with `token_unbounded` | The token cannot be signed out and is not a JWT whose `exp` is within `--max-token-life`. Add `--sign-out-path`, or raise `--max-token-life` (at most `24h`). |
 | Credential change didn't take effect | The running connector caches credentials in memory. Reload it after a change: `docker kill -s HUP mkonnect` (Docker) or `kubectl rollout restart deployment/mkonnect --namespace "$NAMESPACE"` (Kubernetes). See [Applying changes](#applying-changes). |
 | A credentialed tool is unreachable but a proxy is set | Requests that carry a **local credential** deliberately bypass ambient `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`, so the token goes straight to the tool rather than to a proxy. Ensure the connector has *direct* network access to the tool's host. (Unauthenticated `PLUGIN_<NAME>` requests still honor the ambient proxy settings.) |
 

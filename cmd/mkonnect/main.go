@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/memento-knowledge/mkonnect/internal/auth"
 	"github.com/memento-knowledge/mkonnect/internal/cli"
@@ -17,6 +18,7 @@ import (
 	"github.com/memento-knowledge/mkonnect/internal/creds"
 	"github.com/memento-knowledge/mkonnect/internal/plugin"
 	"github.com/memento-knowledge/mkonnect/internal/version"
+	"github.com/memento-knowledge/mkonnect/internal/websignin"
 	"github.com/memento-knowledge/mkonnect/internal/ws"
 )
 
@@ -69,6 +71,13 @@ func main() {
 	client.SetCredsStore(store)
 	client.SetPluginRegistry(reg)
 
+	webSessions, err := websignin.NewTable(websignin.NewSigner(cfg.CABundle), store, cfg.WebSessionsFile)
+	if err != nil {
+		log.Fatalf("mkonnect: web session table load failed: %v", err)
+	}
+	client.SetWebSignIn(webSessions)
+	defer webSessions.Shutdown(shutdownSignOutTimeout)
+
 	go func() {
 		for {
 			select {
@@ -78,6 +87,7 @@ func main() {
 				if err := store.Reload(); err != nil {
 					slog.Warn("creds reload failed", "err", err)
 				}
+				webSessions.Reload()
 				client.SignalStatusPush()
 			}
 		}
@@ -85,3 +95,6 @@ func main() {
 
 	client.Run(ctx)
 }
+
+// shutdownSignOutTimeout bounds the best-effort sign-out of live web sessions at exit.
+const shutdownSignOutTimeout = 5 * time.Second
