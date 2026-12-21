@@ -154,3 +154,71 @@ type TestResultMsg struct {
 	Status      string `json:"status"` // "connected" | "auth_failure" | "unreachable" | "timeout"
 	Diagnostic  string `json:"diagnostic,omitempty"`
 }
+
+// WebSignInMsg asks the connector to sign in to a sign-in-only tool and return the
+// session (ADR-139 §3). ResponderID must be echoed on the result, as on http_request.
+// ReplyBy (RFC 3339) is when the platform stops waiting; it is required.
+type WebSignInMsg struct {
+	Type        string `json:"type"` // "web_sign_in"
+	RequestID   string `json:"request_id"`
+	ResponderID string `json:"responder_id"`
+	Tool        string `json:"tool"`
+	Host        string `json:"host"`
+	Owner       string `json:"owner"`
+	MaxSeconds  int64  `json:"max_seconds"`
+	ReplyBy     string `json:"reply_by"`
+}
+
+// WebSignInResultMsg answers a WebSignInMsg with a session or an error code. It is the
+// one message that carries session values; it never carries the password.
+type WebSignInResultMsg struct {
+	Type        string      `json:"type"` // "web_sign_in_result"
+	RequestID   string      `json:"request_id"`
+	ResponderID string      `json:"responder_id"`
+	SessionID   string      `json:"session_id,omitempty"`
+	ExpiresAt   string      `json:"expires_at,omitempty"`
+	Session     *WebSession `json:"session,omitempty"`
+	Error       string      `json:"error,omitempty"`
+}
+
+// WebSession is a signed-in session in the shape a browser loads: the named cookies
+// (Playwright storageState cookies) or one token and where the page keeps it.
+type WebSession struct {
+	Kind    string      `json:"kind"` // "cookie" | "token"
+	Cookies []WebCookie `json:"cookies,omitempty"`
+	Storage string      `json:"storage,omitempty"` // "local" | "session" | "cookie"
+	Key     string      `json:"key,omitempty"`
+	Value   string      `json:"value,omitempty"`
+}
+
+// WebCookie is one cookie in Playwright storageState form. Expires is Unix seconds, or
+// -1 for a session cookie.
+type WebCookie struct {
+	Name     string  `json:"name"`
+	Value    string  `json:"value"`
+	Domain   string  `json:"domain"`
+	Path     string  `json:"path"`
+	Expires  float64 `json:"expires"`
+	HTTPOnly bool    `json:"httpOnly"`
+	Secure   bool    `json:"secure"`
+	SameSite string  `json:"sameSite"` // "Strict" | "Lax" | "None"
+}
+
+// WebSignOutMsg ends a session by SessionID or, when that is empty, by Owner.
+type WebSignOutMsg struct {
+	Type        string `json:"type"` // "web_sign_out"
+	RequestID   string `json:"request_id"`
+	ResponderID string `json:"responder_id"`
+	Tool        string `json:"tool"`
+	SessionID   string `json:"session_id,omitempty"`
+	Owner       string `json:"owner,omitempty"`
+}
+
+// WebSignOutResultMsg answers a WebSignOutMsg: OK, or an error code.
+type WebSignOutResultMsg struct {
+	Type        string `json:"type"` // "web_sign_out_result"
+	RequestID   string `json:"request_id"`
+	ResponderID string `json:"responder_id"`
+	OK          bool   `json:"ok"`
+	Error       string `json:"error,omitempty"`
+}

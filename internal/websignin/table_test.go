@@ -269,7 +269,7 @@ func TestTableExpirySignsOut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.ExpiresAt.Sub(time.Now()) > time.Second {
+	if time.Until(res.ExpiresAt) > time.Second {
 		t.Fatal("max_seconds must bound the session")
 	}
 	deadline := time.Now().Add(5 * time.Second)

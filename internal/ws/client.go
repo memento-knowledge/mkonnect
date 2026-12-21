@@ -28,14 +28,15 @@ import (
 	"github.com/memento-knowledge/mkonnect/internal/httpclient"
 	"github.com/memento-knowledge/mkonnect/internal/plugin"
 	"github.com/memento-knowledge/mkonnect/internal/proto"
+	"github.com/memento-knowledge/mkonnect/internal/websignin"
 )
 
 // drainTimeout bounds how long a going_away disconnect waits for in-flight request
 // goroutines to finish and write their responses before the connection is torn down.
 const drainTimeout = 10 * time.Second
 
-// signInNotSupportedDiagnostic is the test_result diagnostic of a sign-in-only tool while
-// this connector cannot yet sign in (web_sign_in is not implemented in this release).
+// signInNotSupportedDiagnostic is the test_result diagnostic of a sign-in-only tool when
+// no session table is set (SetWebSignIn), so this connector cannot sign in.
 const signInNotSupportedDiagnostic = "sign_in_not_supported_yet"
 
 // connectionStatusTimeout bounds the initial connection_status write (run before the
@@ -56,15 +57,18 @@ type Client struct {
 	statusCache           map[string]proto.PluginStatus
 	statusMu              sync.RWMutex
 	statusCh              chan struct{}
+	webSignIn             *websignin.Table
+	webSignInSem          chan struct{}
 }
 
 // NewClient creates a new API connector that enrols with the given key store.
 func NewClient(cfg *config.Config, keyStore *auth.KeyStore) *Client {
 	c := &Client{
-		cfg:         cfg,
-		workerSem:   make(chan struct{}, 4), // 4 workers × 32 MiB max body ≈ 128 MiB, matching the default container memory limit
-		statusCache: make(map[string]proto.PluginStatus),
-		statusCh:    make(chan struct{}, 1),
+		cfg:          cfg,
+		workerSem:    make(chan struct{}, 4), // 4 workers × 32 MiB max body ≈ 128 MiB, matching the default container memory limit
+		statusCache:  make(map[string]proto.PluginStatus),
+		statusCh:     make(chan struct{}, 1),
+		webSignInSem: make(chan struct{}, webSignInSlots),
 	}
 	c.gw = gateway.NewClient(gateway.Config{
 		GatewayURL:        cfg.GatewayURL,
@@ -214,12 +218,20 @@ func (c *Client) HandleMessage(ctx context.Context, s gateway.Sender, typ string
 			probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			defer cancel()
 			result := c.probePlugin(probeCtx, key)
-			c.updatePluginStatus(result)
+			if !keepsStatusCache(result) {
+				c.updatePluginStatus(result)
+			}
 			if err := s.Send(ctx, result); err != nil {
 				slog.Warn("failed to send test_result", "err", err)
 			}
 			c.SignalStatusPush()
 		}(msg.ProviderKey)
+
+	case "web_sign_in":
+		c.dispatchWebSignIn(ctx, s, raw)
+
+	case "web_sign_out":
+		c.dispatchWebSignOut(ctx, s, raw)
 
 	default:
 		slog.Debug("ignoring message", "type", typ)
@@ -248,12 +260,9 @@ func (c *Client) probePlugin(ctx context.Context, providerKey string) proto.Test
 		baseURL, _ = c.pluginReg.Get(providerKey)
 	}
 	if haveCredential && credential.IsSignInOnly() {
-		// A sign-in-only tool is tested by signing in and out, which this release does not
-		// do yet. Report it honestly rather than probing the page anonymously, which would
-		// say nothing about the credential.
-		result.Status = "unreachable"
-		result.Diagnostic = signInNotSupportedDiagnostic
-		return result
+		// A sign-in-only tool is tested by signing in and out, not by an anonymous probe
+		// of its page, which would say nothing about the credential.
+		return c.probeSignInTool(ctx, providerKey)
 	}
 	if baseURL == "" {
 		result.Status = "unreachable"
