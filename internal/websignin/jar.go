@@ -49,7 +49,7 @@ func (j *recordingJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 			rec.cookie.Domain = normalizeHost(strings.TrimPrefix(c.Domain, "."))
 		}
 		if rec.cookie.Path == "" || !strings.HasPrefix(rec.cookie.Path, "/") {
-			rec.cookie.Path = "/"
+			rec.cookie.Path = defaultCookiePath(u.Path)
 		}
 		key := cookieKey{rec.cookie.Name, rec.cookie.Domain, rec.cookie.Path}
 		if rec.cookie.MaxAge < 0 || (!rec.cookie.Expires.IsZero() && !rec.cookie.Expires.After(j.now())) {
@@ -81,6 +81,20 @@ func (j *recordingJar) accepted(u *url.URL, rec *recordedCookie) bool {
 }
 
 func (j *recordingJar) Cookies(u *url.URL) []*http.Cookie { return j.jar.Cookies(u) }
+
+// defaultCookiePath is the path of a cookie set without a Path attribute (RFC 6265
+// §5.1.4): the directory of the request path. The inner jar stores the cookie on it, and
+// a browser must be given the same path.
+func defaultCookiePath(requestPath string) string {
+	if requestPath == "" || requestPath[0] != '/' {
+		return "/"
+	}
+	i := strings.LastIndex(requestPath, "/")
+	if i == 0 {
+		return "/"
+	}
+	return requestPath[:i]
+}
 
 // cookiesFor returns the recorded cookies whose name is in names and whose domain is one
 // of hosts or, for a domain cookie, a parent domain of one of them. A domain cookie

@@ -184,7 +184,9 @@ func (r *run) checkRedirect(req *http.Request, via []*http.Request) error {
 	if !r.origins.allows(req.URL) {
 		return http.ErrUseLastResponse
 	}
-	if len(via) == 1 && req.Response != nil && via[0].Method == http.MethodPost {
+	// While a 307 or 308 keeps the POST (with its body), the next answer is still the
+	// login's own. The first hop that turns it into a GET marks the login's answer.
+	if r.loginStatus == 0 && req.Response != nil && via[len(via)-1].Method == http.MethodPost && req.Method != http.MethodPost {
 		r.loginStatus = req.Response.StatusCode
 	}
 	if len(via) >= maxSignInRedirects {

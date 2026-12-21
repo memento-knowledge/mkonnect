@@ -593,7 +593,10 @@ start with a single `/` and are taken literally: no `%` escape, backslash, `#` o
   JWT, its `exp`. At that time the connector signs it out (when there is a sign-out path).
 - **One at a time.** With `--single-session` (the default), a sign-in from another owner while a
   session is live is refused with `account_busy` and that session's expiry. A retry from the same
-  owner gets the same session back.
+  owner gets the same session back, ending at the earlier of its expiry and the new request's limit.
+- **A failed sign-out.** If the application does not accept the sign-out (on a reload, at
+  shutdown, or at expiry), the session is kept on record until its expiry, so no other owner gets
+  the account while the application may still hold it.
 - **A refused password is not retried.** After `credential_rejected` the connector stops posting
   the password, so it cannot lock the account, until the tool's credential changes or the
   connector reloads its credentials (SIGHUP, or a restart). If the account was locked and is now
@@ -605,6 +608,9 @@ start with a single `/` and are taken literally: no `%` escape, backslash, `#` o
   to clear this: a single-session account could then be signed in twice.
 - **Configuration changes.** After a SIGHUP reload, a live session whose tool was removed or changed
   is signed out. At shutdown the connector signs out its live sessions (best effort, 5 seconds).
+- **Test connection.** It signs in and out once, with a session of at most one minute. If the
+  sign-out fails (for example a wrong `--sign-out-path`) the test reports `unreachable` with
+  `upstream_error`, and the account stays held for that minute at most.
 
 `config set` replaces the whole entry. When you rotate the password, pass every recipe flag
 again; the command warns about each optional setting (for example `--sign-out-path` or

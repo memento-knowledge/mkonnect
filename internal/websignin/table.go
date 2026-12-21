@@ -26,6 +26,8 @@ const (
 	TestOwner = "mkonnect:test-connection"
 	// sessionFileVersion is the version of the persisted session file.
 	sessionFileVersion = 1
+	// testSessionBound bounds the session test_connection makes.
+	testSessionBound = time.Minute
 	// replyByMargin is kept free before reply_by so the reply can still reach the
 	// platform before it stops waiting.
 	replyByMargin = time.Second
@@ -266,11 +268,15 @@ func (t *Table) reserve(tool, owner string, cred creds.Credential, maxSession ti
 func (t *Table) existingLocked(e *entry, maxSession time.Duration) (*SignInResult, *entry, *Error) {
 	switch e.state {
 	case stateLive:
-		expires := e.expiresAt
-		if bound := t.now().Add(maxSession); maxSession > 0 && bound.Before(expires) {
-			expires = bound
+		if bound := t.now().Add(maxSession); maxSession > 0 && bound.Before(e.expiresAt) {
+			// The connector ends the session at the time it reports.
+			e.expiresAt = bound
+			t.armTimer(e)
+			if err := t.persistLocked(); err != nil {
+				slog.Warn("web session file not updated", "tool", e.tool, "err", err)
+			}
 		}
-		return &SignInResult{SessionID: e.sessionID, ExpiresAt: expires, Session: e.sess, Recipe: *e.cred.Form}, nil, nil
+		return &SignInResult{SessionID: e.sessionID, ExpiresAt: e.expiresAt, Session: e.sess, Recipe: *e.cred.Form}, nil, nil
 	case stateLost:
 		return nil, nil, &Error{Code: CodeSessionLost, ExpiresAt: e.expiresAt}
 	default:
@@ -391,9 +397,14 @@ func (t *Table) SignOut(tool, sessionID, owner string) *Error {
 	t.mu.Unlock()
 
 	if err := t.remoteSignOut(e.cred, e.sess); err != nil {
-		// Keep the entry: its expiry timer tries once more, then drops it.
+		// Keep the entry: its expiry timer tries once more, then drops it. If the tool's
+		// credential changed meanwhile (a reload skipped this entry while it was signing
+		// out), it is no longer handed out: it is lost and ends at its expiry.
 		t.mu.Lock()
 		e.state = stateLive
+		if current, ok := t.creds.Get(e.tool); !ok || !reflect.DeepEqual(current, e.cred) {
+			e.state = stateLost
+		}
 		t.armTimer(e)
 		t.mu.Unlock()
 		return codeErr(CodeUpstreamError)
@@ -476,9 +487,29 @@ func (t *Table) Reload() {
 	for _, e := range stale {
 		go func(e *entry) {
 			defer t.work.Done()
-			t.drop(e, t.remoteSignOut(e.cred, e.sess) == nil)
+			t.endOrKeep(e)
 		}(e)
 	}
+}
+
+// endOrKeep signs e out and drops it. If the sign-out fails the entry stays recorded as
+// lost until its expiry, so the account is not handed to another owner (now or after a
+// restart) while the application may still hold the session.
+func (t *Table) endOrKeep(e *entry) {
+	if t.remoteSignOut(e.cred, e.sess) == nil {
+		t.drop(e, true)
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if cur := t.entries[entryKey{e.tool, e.owner}]; cur != e {
+		return
+	}
+	e.state = stateLost
+	if !t.closing {
+		t.armTimer(e)
+	}
+	slog.Warn("web session kept until its expiry: sign-out failed", "tool", e.tool, "owner", e.owner, "session_id", e.sessionID)
 }
 
 // Shutdown signs out every live session, in parallel, within timeout. Lost entries stay
@@ -504,7 +535,7 @@ func (t *Table) Shutdown(timeout time.Duration) {
 			wg.Add(1)
 			go func(e *entry) {
 				defer wg.Done()
-				t.drop(e, t.remoteSignOut(e.cred, e.sess) == nil)
+				t.endOrKeep(e)
 			}(e)
 		}
 		wg.Wait()
@@ -542,13 +573,16 @@ func (t *Table) Test(ctx context.Context, tool string, deadline time.Time) (time
 	if o, err := originsFor(cred); err == nil {
 		host = o.page.host
 	}
-	res, err := t.SignIn(ctx, tool, host, TestOwner, cred.Form.MaxSessionDuration(), deadline)
+	// A short bound: if the sign-out fails (for example a wrong sign-out path), the
+	// account is free again soon instead of after the tool's full session time.
+	res, err := t.SignIn(ctx, tool, host, TestOwner, testSessionBound, deadline)
 	if err != nil {
 		return 0, err
 	}
 	lifetime := res.Session.TokenLifetime
 	if serr := t.SignOut(tool, res.SessionID, ""); serr != nil {
 		slog.Warn("test_connection sign-out failed", "tool", tool, "code", serr.Code)
+		return lifetime, serr
 	}
 	return lifetime, nil
 }
