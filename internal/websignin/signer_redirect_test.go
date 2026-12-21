@@ -35,7 +35,7 @@ func TestPathlessCookieKeepsItsDefaultPath(t *testing.T) {
 
 // A 307/308 keeps the POST, so the next hop is the login's own answer.
 func TestRefusalAfterA307Or308IsACredentialRejection(t *testing.T) {
-	for _, code := range []int{307, 308} {
+	for _, code := range []int{http.StatusTemporaryRedirect, http.StatusPermanentRedirect} {
 		h := newHarness(t, map[string]http.HandlerFunc{appHost: mux(map[string]http.HandlerFunc{
 			"/login": func(w http.ResponseWriter, r *http.Request) {
 				http.Redirect(w, r, "/login/", code)
@@ -55,8 +55,8 @@ func TestRefusalAfterA307Or308IsACredentialRejection(t *testing.T) {
 
 func TestTokenRefusalAfterA308IsACredentialRejection(t *testing.T) {
 	h := newHarness(t, map[string]http.HandlerFunc{appHost: mux(map[string]http.HandlerFunc{
-		"/api/login":    func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/api/v2/login", 308) },
-		"/api/v2/login": func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(401) },
+		"/api/login":    func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, "/api/v2/login", http.StatusPermanentRedirect) },
+		"/api/v2/login": func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusUnauthorized) },
 	})})
 	_, err := signIn(h, tokenCred(nil))
 	if err == nil || err.Code != CodeCredentialRejected {
