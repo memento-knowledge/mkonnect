@@ -363,13 +363,15 @@ func (t *Table) expire(tool, owner, sessionID string) {
 		t.mu.Unlock()
 		return
 	}
-	live := e.state == stateLive
+	// A lost entry kept after a failed sign-out still holds its session and gets one
+	// more try; one loaded from the file after a restart has no values to sign out with.
+	holdsSession := e.sess != nil
 	e.state = stateSigningOut
 	t.work.Add(1)
 	t.mu.Unlock()
 	defer t.work.Done()
 	signedOut := false
-	if live {
+	if holdsSession {
 		signedOut = t.remoteSignOut(e.cred, e.sess) == nil
 	}
 	t.drop(e, signedOut)

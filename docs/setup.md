@@ -596,7 +596,8 @@ start with a single `/` and are taken literally: no `%` escape, backslash, `#` o
   owner gets the same session back, ending at the earlier of its expiry and the new request's limit.
 - **A failed sign-out.** If the application does not accept the sign-out (on a reload, at
   shutdown, or at expiry), the session is kept on record until its expiry, so no other owner gets
-  the account while the application may still hold it.
+  the account while the application may still hold it. Its owner gets `session_lost`. At the
+  expiry the connector tries the sign-out once more, unless it restarted in between.
 - **A refused password is not retried.** After `credential_rejected` the connector stops posting
   the password, so it cannot lock the account, until the tool's credential changes or the
   connector reloads its credentials (SIGHUP, or a restart). If the account was locked and is now
