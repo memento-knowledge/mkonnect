@@ -234,18 +234,7 @@ func credentialRepresentations(cred creds.Credential) []string {
 
 	values := []string{cred.Token}
 	appendEncoded := func(value string) {
-		for _, encoded := range []string{
-			url.QueryEscape(value),
-			url.PathEscape(value),
-			base64.StdEncoding.EncodeToString([]byte(value)),
-			base64.RawStdEncoding.EncodeToString([]byte(value)),
-			base64.URLEncoding.EncodeToString([]byte(value)),
-			base64.RawURLEncoding.EncodeToString([]byte(value)),
-		} {
-			if encoded != value {
-				values = append(values, encoded)
-			}
-		}
+		values = append(values, creds.EncodedForms(value)...)
 	}
 	appendEncoded(cred.Token)
 	switch cred.Auth {
@@ -363,6 +352,17 @@ func requestExpired(expiresAt string, now time.Time) (expired bool, deadline tim
 		return false, time.Time{}, err
 	}
 	return now.After(deadline), deadline, nil
+}
+
+// TransportErrorCode classifies an error from an upstream call into an error-marker code
+// (see transportErrorCode). Exported for the web sign-in client, which reports the same
+// classes.
+func TransportErrorCode(err error) string { return transportErrorCode(err) }
+
+// RequestExpired is requestExpired, exported for the web sign-in messages, which carry a
+// reply_by deadline in the same RFC 3339 form.
+func RequestExpired(deadline string, now time.Time) (bool, time.Time, error) {
+	return requestExpired(deadline, now)
 }
 
 // HTTPPluginHandler processes an inbound HTTPRequestMsg, returning status, response headers,
