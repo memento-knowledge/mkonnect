@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,7 +31,7 @@ const MinBasicPasswordLength = 10
 // MinSecretLength returns the minimum length, in characters, of the local secret for
 // the given authentication mode.
 func MinSecretLength(auth string) int {
-	if auth == "basic" {
+	if auth == "basic" || auth == AuthForm {
 		return MinBasicPasswordLength
 	}
 	return MinTokenLength
@@ -39,8 +40,11 @@ func MinSecretLength(auth string) int {
 // secretLengthError is the error for a secret shorter than its mode allows. It never
 // includes the secret.
 func secretLengthError(auth string) error {
-	if auth == "basic" {
+	switch auth {
+	case "basic":
 		return fmt.Errorf("basic-auth password must be at least %d characters", MinBasicPasswordLength)
+	case AuthForm:
+		return fmt.Errorf("form password must be at least %d characters", MinBasicPasswordLength)
 	}
 	return fmt.Errorf("token must be at least %d characters", MinTokenLength)
 }
@@ -73,7 +77,7 @@ const (
 // an upstream timeout) extend this struct.
 type Credential struct {
 	BaseURL  string `json:"base_url"`
-	Auth     string `json:"auth,omitempty"` // "bearer", "basic", or ""
+	Auth     string `json:"auth,omitempty"` // "bearer", "basic", "form" (AuthForm), or ""
 	Username string `json:"username,omitempty"`
 	Token    string `json:"token,omitempty"`
 	// StripHeaders lists extra inbound request headers to drop before forwarding, in
@@ -112,6 +116,9 @@ type Credential struct {
 	// so a value above those does not extend them. It is operator configuration, never taken
 	// from an inbound message, and applies only to forwarded http_request calls.
 	UpstreamTimeout string `json:"upstream_timeout,omitempty"`
+	// Form is the sign-in recipe of a sign-in-only tool (Auth == AuthForm), and must be
+	// absent for every other mode. See FormRecipe.
+	Form *FormRecipe `json:"form,omitempty"`
 }
 
 // Validate checks the local authentication fields without including credential
@@ -139,8 +146,15 @@ func (c Credential) Validate() error {
 		if err := ValidateSecretLength(c.Auth, c.Token); err != nil {
 			return err
 		}
+	case AuthForm:
+		if err := c.validateForm(); err != nil {
+			return err
+		}
 	default:
 		return errors.New("unsupported authentication mode")
+	}
+	if c.Auth != AuthForm && c.Form != nil {
+		return errors.New("a sign-in recipe requires the form authentication mode")
 	}
 	// Validate (but do not mutate — value receiver) any extra headers to strip. The
 	// plugin handler canonicalises these at lookup time, so only reject names that are
@@ -212,10 +226,36 @@ func (c Credential) UpstreamTimeoutDuration() (time.Duration, bool) {
 	return d, true
 }
 
+// validateForm checks a sign-in-only tool: a username, a password at least as long as a
+// basic-auth password, an https base URL (the password and the session travel over it),
+// and a valid recipe.
+func (c Credential) validateForm() error {
+	if c.Username == "" {
+		return errors.New("form authentication requires a username")
+	}
+	if err := ValidateSecretLength(c.Auth, c.Token); err != nil {
+		return err
+	}
+	if u, err := url.Parse(c.BaseURL); err != nil || u.Scheme != "https" || u.Host == "" {
+		return errors.New("form authentication requires an https base_url")
+	}
+	if c.Form == nil {
+		return errors.New("form authentication requires a sign-in recipe")
+	}
+	return c.Form.Validate()
+}
+
+// IsSignInOnly reports whether this is a sign-in-only tool (AuthForm). Such a tool never
+// forwards http_request traffic.
+func (c Credential) IsSignInOnly() bool {
+	return c.Auth == AuthForm
+}
+
 // HasAuthorization reports whether this credential has the local fields needed
-// to construct an Authorization header.
+// to construct an Authorization header. A sign-in-only tool never has one: its
+// password is posted to a login form, never sent as a header.
 func (c Credential) HasAuthorization() bool {
-	return c.Auth != "" && c.Validate() == nil
+	return c.Auth != "" && c.Auth != AuthForm && c.Validate() == nil
 }
 
 // ApplyAuthorization adds this credential's Authorization header to req when its

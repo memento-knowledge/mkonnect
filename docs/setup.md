@@ -258,7 +258,8 @@ restrictive permissions outside your checkout and remove it after the Secret has
    [Use one namespace for every command](installation.md#use-one-namespace-for-every-command)).
 
    Each entry's fields are the same as the CLI options: `base_url` (required), `auth` (`bearer`,
-   `basic`, or omit for none), `username` (basic auth only), `token` (at least 16 characters for bearer, 10 for basic), an
+   `basic`, `form`, or omit for none), `username` (basic and form auth only), `token` (at least 16 characters for bearer, 10 for basic and form), `form` (the sign-in recipe of a `form` tool; see
+   [Sign-in-only tools](#sign-in-only-tools)), an
    optional `strip_headers` (a list of extra inbound headers to drop — see below), an optional
    `strip_query_params` (a list of extra inbound query-parameter names to drop — see below), an
    optional `ca_bundle` (an absolute path to a PEM bundle of extra root CA(s) to trust for this tool's
@@ -513,6 +514,104 @@ unset JENKINS_API_TOKEN
 The connector adds the `Authorization: Basic …` header, encoding `username:token` locally — here
 the Jenkins API token is the `token` and is sent as the password.
 
+## Sign-in-only tools
+
+> **Status:** this release stores and validates sign-in-only tools, refuses to forward requests to
+> them, and reports them in the portal. Signing in (`web_sign_in` / `web_sign_out`) arrives in the
+> next release; until then, **Test** in the portal reports `sign_in_not_supported_yet`.
+
+Some checks need a web application **signed in** as a service account: for example, a browser
+check that reads pages only that account can see. A sign-in-only tool keeps that account's
+password on the connector, with a recipe for signing in. When the platform asks, the connector
+signs in and returns only the session (a few named cookies, or one token) for a bounded time. The
+password never leaves the connector, and the tool never forwards ordinary requests: an
+`http_request` to it is refused with the `sign_in_only_tool` marker.
+
+Use an account with **read-only** rights in the application. The session the connector returns is
+used by a browser outside this connector until it expires.
+
+Set the values for your application first. The example is a generic application that signs in with
+a JSON `POST` and answers with a token; replace every value with your application's own (your
+browser's developer tools show the login request and its answer):
+
+```bash
+TOOL_NAME=''         # the tool name the portal shows for this Web Application
+TOOL_BASE_URL=''     # e.g. https://app.example.test (https is required)
+TOOL_USERNAME=''     # the service account's username
+: "${TOOL_NAME:?}" "${TOOL_BASE_URL:?}" "${TOOL_USERNAME:?}"
+```
+
+Then read the password:
+
+```bash
+printf 'Paste the service account password: ' >&2
+IFS= read -r -s TOOL_TOKEN
+```
+
+Enter the password at the prompt, then run the rest:
+
+```bash
+printf '\n' >&2
+: "${TOOL_TOKEN:?the password is empty; run the read block again}"
+printf %s "$TOOL_TOKEN" | \
+  mkonnect_exec connector config set "$TOOL_NAME" \
+    --base-url "$TOOL_BASE_URL" \
+    --auth form --username "$TOOL_USERNAME" --token-stdin \
+    --login-post-path /api/login --login-format json \
+    --username-field username --password-field password \
+    --session-kind token --token-json-field data.token \
+    --token-storage local:app.token --token-header 'Authorization: Bearer ${token}' \
+    --signed-in-check-path /api/me --max-session 60m
+unset TOOL_TOKEN
+```
+
+| Flag | Meaning |
+|---|---|
+| `--login-page-path`, `--hidden-fields` | Optional. A page fetched first, and the hidden form fields (for example an anti-forgery token) copied from it into the login. |
+| `--login-post-path`, `--login-format form\|json`, `--username-field`, `--password-field` | The login request: where it is posted, its body format, and the two field names. |
+| `--login-host` | `host` or `host:port` of the login and sign-out requests, when they are not on the base URL's host. The connector talks only to the base URL's origin and this one. |
+| `--session-kind cookie\|token` | `cookie`: return the cookies named in `--session-cookies`. `token`: return the one JSON field `--token-json-field` of the login answer. |
+| `--session-cookies` | Cookie kind: comma-separated cookie names. |
+| `--token-json-field` | Token kind: the token's dotted path in the login answer, e.g. `data.token`. |
+| `--token-storage local:<key>\|session:<key>\|cookie:<name>` | Token kind: where the application's pages keep the token. |
+| `--token-storage-value` | Token kind: the stored value with `${token}` (default: the bare token), for pages that store, for example, a JSON object. |
+| `--token-header 'Name: template'` | Token kind: how the connector presents the token on the check and sign-out, e.g. `Authorization: Bearer ${token}`. |
+| `--signed-in-check-path` | A path that answers `2xx` only when signed in. No redirect is followed: a redirect to the login page means "not signed in". |
+| `--sign-out-path` | Ends a session (`POST`). Required for the cookie kind. |
+| `--max-session` | The longest a session lives. Default `60m`, at most `4h`. |
+| `--max-token-life` | The longest a token that cannot be signed out may stay valid. Default `--max-session`, at most `24h`. Without a sign-out path, a token that is not a JWT, or whose `exp` is later than this, is refused. |
+| `--single-session` | On by default: one live session at a time, for applications that allow one session per user. Turn it off (`--single-session=false`) only if the application allows parallel sessions. |
+
+Paths are absolute from the origin root: the base URL's own path does not prefix them. Paths must
+start with a single `/`; only `--signed-in-check-path` may carry a query string.
+
+In a mounted credentials file (see [Mounting a Secret as the credential file](#mounting-a-secret-as-the-credential-file-kubernetes)),
+a sign-in-only tool has `"auth": "form"`, the `username`, the password as `token`, and the recipe
+under `form`, with the flag names in snake case:
+
+```json
+{
+  "webapp": {
+    "base_url": "https://app.example.test",
+    "auth": "form",
+    "username": "REPLACE_WITH_USERNAME",
+    "token": "REPLACE_WITH_PASSWORD",
+    "form": {
+      "login_post_path": "/api/login",
+      "login_format": "json",
+      "username_field": "username",
+      "password_field": "password",
+      "session_kind": "token",
+      "token_json_field": "data.token",
+      "token_storage": "local:app.token",
+      "token_header": "Authorization: Bearer ${token}",
+      "signed_in_check_path": "/api/me",
+      "max_session": "60m"
+    }
+  }
+}
+```
+
 ## Token rules
 
 - **Stdin only.** Tokens must be supplied through `--token-stdin`. A `--token <value>` flag is
@@ -528,6 +627,8 @@ the Jenkins API token is the `token` and is sent as the password.
 - **Trailing newline is trimmed**, so `printf %s` and `echo` both work; prefer `printf %s` to avoid
   a stray newline in the first place.
 - A username (basic auth) must not contain a `:`.
+- A sign-in-only tool's password (`--auth form`) must be at least 10 characters, as for basic auth,
+  and its base URL must be `https`.
 
 ## Manage configured tools
 

@@ -581,6 +581,15 @@ func HTTPHandler(registry *Registry, store *creds.Store, defaultCABundle string)
 			return 404, errHeaders(ErrCodeProviderNotFound), &s, nil
 		}
 
+		// A sign-in-only tool holds a web application's password for web_sign_in alone. It
+		// never forwards a request: forwarding would let a caller reach the application
+		// without the session bounds, and the password must not be usable any other way.
+		// Refused before the method, path or body are read, so nothing is sent upstream.
+		if haveCred && cred.IsSignInOnly() {
+			return http.StatusForbidden, errHeaders(ErrCodeSignInOnlyTool),
+				errBody(`{"error":"this tool only signs in; it does not forward requests"}`), nil
+		}
+
 		// Validate method.
 		method := strings.ToUpper(strings.TrimSpace(msg.Method))
 		if method == "" {

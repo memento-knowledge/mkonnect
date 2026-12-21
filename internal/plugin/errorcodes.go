@@ -26,7 +26,8 @@ const ErrorHeader = "X-Mkonnect-Error"
 //     upstream, so no write can have happened): ErrCodeProviderNotFound,
 //     ErrCodeMethodNotAllowed, ErrCodeInvalidPath, ErrCodePathBlocked,
 //     ErrCodeInvalidBaseURL, ErrCodeInvalidCABundle, ErrCodeRequestTooLarge,
-//     ErrCodeExpired, and ErrCodeUpstreamUnreachable (connection never established).
+//     ErrCodeExpired, ErrCodeSignInOnlyTool, and ErrCodeUpstreamUnreachable
+//     (connection never established).
 //   - Forwarded, response withheld (the upstream was contacted and may have acted,
 //     but the connector did not relay its response): ErrCodeResponseTooLarge,
 //     ErrCodeUpstreamCredentialLeak.
@@ -80,6 +81,10 @@ const (
 	// has already abandoned after its timeout. A request with no expires_at, or one whose
 	// value cannot be parsed, is handled normally (the field is optional and fails open).
 	ErrCodeExpired = "expired"
+	// ErrCodeSignInOnlyTool: the provider is a sign-in-only tool (auth "form"), which
+	// answers web_sign_in and web_sign_out only and never forwards an http_request. Not
+	// forwarded.
+	ErrCodeSignInOnlyTool = "sign_in_only_tool"
 )
 
 // errHeaders returns the response-header map that marks a synthesised response

@@ -34,6 +34,10 @@ import (
 // goroutines to finish and write their responses before the connection is torn down.
 const drainTimeout = 10 * time.Second
 
+// signInNotSupportedDiagnostic is the test_result diagnostic of a sign-in-only tool while
+// this connector cannot yet sign in (web_sign_in is not implemented in this release).
+const signInNotSupportedDiagnostic = "sign_in_not_supported_yet"
+
 // connectionStatusTimeout bounds the initial connection_status write (run before the
 // heartbeat exists to tear down a wedged connection) and the status_request response.
 const connectionStatusTimeout = 30 * time.Second
@@ -243,6 +247,14 @@ func (c *Client) probePlugin(ctx context.Context, providerKey string) proto.Test
 	if baseURL == "" && c.pluginReg != nil {
 		baseURL, _ = c.pluginReg.Get(providerKey)
 	}
+	if haveCredential && credential.IsSignInOnly() {
+		// A sign-in-only tool is tested by signing in and out, which this release does not
+		// do yet. Report it honestly rather than probing the page anonymously, which would
+		// say nothing about the credential.
+		result.Status = "unreachable"
+		result.Diagnostic = signInNotSupportedDiagnostic
+		return result
+	}
 	if baseURL == "" {
 		result.Status = "unreachable"
 		result.Diagnostic = "not configured"
@@ -425,10 +437,21 @@ func (c *Client) cachedPluginStatus(key string) proto.PluginStatus {
 	c.statusMu.RLock()
 	s, ok := c.statusCache[key]
 	c.statusMu.RUnlock()
-	if ok {
-		return s
+	if !ok {
+		s = proto.PluginStatus{ProviderKey: key, Status: "not_configured"}
 	}
-	return proto.PluginStatus{ProviderKey: key, Status: "not_configured"}
+	s.SignInRecipe = c.isSignInOnly(key)
+	return s
+}
+
+// isSignInOnly reports whether the plugin is a sign-in-only tool. It is read from the
+// credential store on every status build, so a reload is reflected at once.
+func (c *Client) isSignInOnly(key string) bool {
+	if c.credsStore == nil {
+		return false
+	}
+	cred, ok := c.credsStore.Get(key)
+	return ok && cred.IsSignInOnly()
 }
 
 // buildConnectionStatus assembles the current connection_status message.

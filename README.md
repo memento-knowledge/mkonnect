@@ -68,6 +68,7 @@ The code tells the consumer whether the request can have reached the upstream:
 | `upstream_timeout` | 504 | Unknown | The upstream did not respond in time (connecting, sending, or reading the response). |
 | `upstream_error` | 504 | Unknown | A transport error other than a timeout or dial failure (e.g. TLS failure or reset); the request may already have been sent. |
 | `expired` | 504 | No | The request's `expires_at` deadline had already passed when it was received; it was not forwarded. |
+| `sign_in_only_tool` | 403 | No | The provider is a sign-in-only tool (`--auth form`), which never forwards a request. See [Sign-in-only tools](docs/setup.md#sign-in-only-tools). |
 
 A request may carry an optional `expires_at` deadline (RFC 3339 with a UTC offset, e.g. `2026-10-20T12:00:00Z`; fractional seconds allowed). When present and already in the past on arrival, the connector does not forward the request and returns the `expired` marker above — a safe default against the outbound queue redelivering a request the caller abandoned after its timeout. The deadline is only checked on arrival; it does not bound the upstream call itself. It is compared against the connector host's clock, which should be NTP-synced. The field is optional and backward-compatible: an absent value (older platform messages) or an unparseable string is ignored and the request is forwarded as before. It must be a JSON *string*: like any other field, a non-string value (e.g. a number) fails to decode the message, which is then dropped with no response.
 
