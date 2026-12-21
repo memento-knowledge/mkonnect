@@ -31,6 +31,7 @@ func TestErrorCodeValues(t *testing.T) {
 		"ErrCodeInvalidBaseURL":         "invalid_base_url",
 		"ErrCodeUpstreamCredentialLeak": "upstream_credential_leak",
 		"ErrCodeExpired":                "expired",
+		"ErrCodeSignInOnlyTool":         "sign_in_only_tool",
 	}
 	got := map[string]string{
 		"ErrCodeUpstreamTimeout":        ErrCodeUpstreamTimeout,
@@ -45,6 +46,7 @@ func TestErrorCodeValues(t *testing.T) {
 		"ErrCodeInvalidBaseURL":         ErrCodeInvalidBaseURL,
 		"ErrCodeUpstreamCredentialLeak": ErrCodeUpstreamCredentialLeak,
 		"ErrCodeExpired":                ErrCodeExpired,
+		"ErrCodeSignInOnlyTool":         ErrCodeSignInOnlyTool,
 	}
 	for name, wantVal := range want {
 		if got[name] != wantVal {

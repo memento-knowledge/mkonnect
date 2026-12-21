@@ -58,14 +58,14 @@ func runConfig(args []string, stdin io.Reader, w io.Writer) error {
 
 func runConfigSet(args []string, stdin io.Reader, w io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: connector config set <plugin> --base-url <url> [--auth bearer|basic --token-stdin [--username <username>]]")
+		return errors.New("usage: connector config set <plugin> --base-url <url> [--auth bearer|basic|form --token-stdin [--username <username>] [sign-in recipe flags for form]]")
 	}
 	plugin := args[0]
 	fs := flag.NewFlagSet("config set", flag.ContinueOnError)
 	fs.SetOutput(w)
 	baseURL := fs.String("base-url", "", "Base URL of the plugin service (required)")
-	auth := fs.String("auth", "", "Auth type: bearer or basic")
-	username := fs.String("username", "", "Username for basic auth")
+	auth := fs.String("auth", "", "Auth type: bearer, basic, or form (a sign-in-only tool)")
+	username := fs.String("username", "", "Username for basic or form auth")
 	// Keep --token defined only to return a clear, secret-safe error to callers of
 	// older releases. Tokens are intentionally never accepted through command args.
 	fs.String("token", "", "Unsupported; use --token-stdin")
@@ -74,6 +74,7 @@ func runConfigSet(args []string, stdin io.Reader, w io.Writer) error {
 	stripQueryParams := fs.String("strip-query-params", "", "Comma-separated extra inbound URL query-parameter names to strip before forwarding, in addition to the credential-parameter defaults applied when a local credential is used")
 	caBundle := fs.String("ca-bundle", "", "Absolute path to a PEM file of additional root CA(s) to trust for this plugin's upstream TLS (added to the system trust store; never disables verification)")
 	upstreamTimeout := fs.String("upstream-timeout", "", "Per-plugin upstream request timeout as a Go duration with a unit (e.g. 30s, 2m), between 1s and 10m; omit to use the connector default (10s). Applies only to forwarded requests, not the test-connection probe")
+	recipe := defineFormRecipeFlags(fs)
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
@@ -97,24 +98,28 @@ func runConfigSet(args []string, stdin io.Reader, w io.Writer) error {
 		return errors.New("--base-url must not include userinfo, query parameters, or fragments")
 	}
 	switch *auth {
-	case "", "bearer", "basic":
+	case "", "bearer", "basic", creds.AuthForm:
 	default:
-		return fmt.Errorf("unsupported auth type: %q (supported: 'bearer', 'basic')", *auth)
+		return fmt.Errorf("unsupported auth type: %q (supported: 'bearer', 'basic', 'form')", *auth)
+	}
+	formRecipe, err := recipe.build(fs, *auth)
+	if err != nil {
+		return err
 	}
 	switch *auth {
 	case "":
 		if *tokenStdin {
-			return errors.New("--token-stdin requires --auth bearer or --auth basic")
+			return errors.New("--token-stdin requires --auth bearer, basic or form")
 		}
 		if *username != "" {
-			return errors.New("--username requires --auth basic")
+			return errors.New("--username requires --auth basic or form")
 		}
 	case "bearer":
 		if !*tokenStdin {
 			return errors.New("--auth bearer requires --token-stdin")
 		}
 		if *username != "" {
-			return errors.New("--username is only valid with --auth basic")
+			return errors.New("--username is only valid with --auth basic or form")
 		}
 	case "basic":
 		if *username == "" {
@@ -125,6 +130,16 @@ func runConfigSet(args []string, stdin io.Reader, w io.Writer) error {
 		}
 		if !*tokenStdin {
 			return errors.New("--auth basic requires --token-stdin")
+		}
+	case creds.AuthForm:
+		if *username == "" {
+			return errors.New("--auth form requires --username")
+		}
+		if !*tokenStdin {
+			return errors.New("--auth form requires --token-stdin (the password)")
+		}
+		if u.Scheme != "https" {
+			return errors.New("--auth form requires an https --base-url")
 		}
 	}
 
@@ -182,6 +197,14 @@ func runConfigSet(args []string, stdin io.Reader, w io.Writer) error {
 		if existing.UpstreamTimeout != "" && newUpstreamTimeout == "" {
 			fmt.Fprintf(w, "Warning: cleared the previously configured upstream-timeout for %q; re-pass --upstream-timeout to keep it.\n", plugin)
 		}
+		if existing.Form != nil && formRecipe == nil {
+			fmt.Fprintf(w, "Warning: cleared the previously configured sign-in recipe for %q; re-pass --auth form and its flags to keep it.\n", plugin)
+		}
+		if existing.Form != nil && formRecipe != nil {
+			for _, flagName := range droppedRecipeSettings(existing.Form, formRecipe) {
+				fmt.Fprintf(w, "Warning: cleared the previously configured %s for %q; re-pass --%s to keep it.\n", flagName, plugin, flagName)
+			}
+		}
 	}
 	if err := store.Set(plugin, creds.Credential{
 		BaseURL:          *baseURL,
@@ -192,6 +215,7 @@ func runConfigSet(args []string, stdin io.Reader, w io.Writer) error {
 		StripQueryParams: newStripQuery,
 		CABundle:         newCABundle,
 		UpstreamTimeout:  newUpstreamTimeout,
+		Form:             formRecipe,
 	}); err != nil {
 		return fmt.Errorf("save credential: %w", err)
 	}
@@ -243,7 +267,7 @@ func runConfigList(w io.Writer) error {
 	for _, name := range names {
 		cred := list[name]
 		auth := "(none)"
-		if cred.Auth == "bearer" || cred.Auth == "basic" {
+		if cred.Auth == "bearer" || cred.Auth == "basic" || cred.Auth == creds.AuthForm {
 			auth = cred.Auth + " ***"
 		}
 		fmt.Fprintf(w, "%-20s  %-40s  %s\n", name, cred.BaseURL, auth)
@@ -259,6 +283,7 @@ func runConfigList(w io.Writer) error {
 		if cred.UpstreamTimeout != "" {
 			fmt.Fprintf(w, "%-20s  upstream-timeout: %s\n", "", cred.UpstreamTimeout)
 		}
+		printFormRecipe(w, "%-20s  ", cred.Form)
 	}
 	return nil
 }
@@ -301,6 +326,9 @@ func runStatus(_ []string, w io.Writer) error {
 		if cred.Auth == "bearer" || cred.Auth == "basic" {
 			authDesc = cred.Auth
 		}
+		if cred.Auth == creds.AuthForm {
+			authDesc = "form, sign-in only"
+		}
 		fmt.Fprintf(w, "  %-20s  %s  [%s]\n", name, cred.BaseURL, authDesc)
 		if len(cred.StripHeaders) > 0 {
 			fmt.Fprintf(w, "  %-20s  strip-headers: %s\n", "", strings.Join(cred.StripHeaders, ", "))
@@ -314,6 +342,7 @@ func runStatus(_ []string, w io.Writer) error {
 		if cred.UpstreamTimeout != "" {
 			fmt.Fprintf(w, "  %-20s  upstream-timeout: %s\n", "", cred.UpstreamTimeout)
 		}
+		printFormRecipe(w, "  %-20s  ", cred.Form)
 	}
 	fmt.Fprintln(w, "\nBridge connection status is visible in the Memento portal.")
 	return nil

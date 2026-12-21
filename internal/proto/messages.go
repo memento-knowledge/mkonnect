@@ -124,6 +124,10 @@ type PluginStatus struct {
 	Status       string `json:"status"` // "configured_connected" | "configured_error" | "not_configured"
 	LastTestedAt string `json:"last_tested_at,omitempty"`
 	ErrorDetail  string `json:"error_detail,omitempty"`
+	// SignInRecipe is true for a sign-in-only tool (auth "form"): it holds a sign-in
+	// recipe and answers web_sign_in / web_sign_out only. The recipe's values are never
+	// reported.
+	SignInRecipe bool `json:"sign_in_recipe,omitempty"`
 }
 
 // ConnectionStatusMsg is emitted by the connector on connect, config change, and heartbeat.
