@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -42,6 +43,23 @@ const (
 // TokenPlaceholder is the only template variable of TokenStorageValue and TokenHeader.
 const TokenPlaceholder = "${token}"
 
+// Template variables of an extra stored value (StoredValue.Value), besides TokenPlaceholder:
+// the sign-in time in Unix milliseconds, and how many whole seconds the token itself stays
+// valid after the sign-in (from a JWT's exp).
+const (
+	SignedInAtMsPlaceholder = "${signed_in_at_ms}"
+	ExpiresInPlaceholder    = "${expires_in}"
+)
+
+// Bounds of the extra stored values of a token session.
+const (
+	MaxStoredValues       = 8
+	MaxStoredValueKey     = 128
+	MaxStoredValueLength  = 1024
+	maxCognitoPoolIDLen   = 55
+	maxCognitoClientIDLen = 128
+)
+
 // Session lifetime bounds. The maxima are guardrails, not tuning knobs: a session held by
 // a browser outside this connector must end soon, and a token the connector cannot revoke
 // must not outlive a day. They are deliberately not configurable.
@@ -63,10 +81,15 @@ type FormRecipe struct {
 	HiddenFields  []string `json:"hidden_fields,omitempty"`
 	// LoginPostPath receives the login as a POST in LoginFormat, with the username and
 	// password under UsernameField and PasswordField.
-	LoginPostPath string `json:"login_post_path"`
-	LoginFormat   string `json:"login_format"`
-	UsernameField string `json:"username_field"`
-	PasswordField string `json:"password_field"`
+	LoginPostPath string `json:"login_post_path,omitempty"`
+	LoginFormat   string `json:"login_format,omitempty"`
+	UsernameField string `json:"username_field,omitempty"`
+	PasswordField string `json:"password_field,omitempty"`
+	// Cognito, when set, replaces the login above: the connector signs in through Amazon
+	// Cognito's API with SRP (the password is never sent) and keeps the access token. The
+	// login fields, the token JSON field, the login host and the sign-out path must then be
+	// empty, and the session kind must be token.
+	Cognito *CognitoLogin `json:"cognito,omitempty"`
 	// SessionKind selects what a sign-in returns: the cookies named in SessionCookies, or
 	// the one JSON field TokenJSONField of the login answer.
 	SessionKind    string   `json:"session_kind"`
@@ -80,6 +103,9 @@ type FormRecipe struct {
 	TokenStorage      string `json:"token_storage,omitempty"`
 	TokenStorageValue string `json:"token_storage_value,omitempty"`
 	TokenHeader       string `json:"token_header,omitempty"`
+	// TokenStorageExtra are more values the application's pages keep next to the token (for
+	// example a client id or the sign-in time), handed back with it. Token kind only.
+	TokenStorageExtra []StoredValue `json:"token_storage_extra,omitempty"`
 	// LoginHost is the host (optionally host:port) of the login and sign-out requests when
 	// it is not the base URL's host. Requests go only to the base origin and this origin.
 	LoginHost string `json:"login_host,omitempty"`
@@ -96,6 +122,83 @@ type FormRecipe struct {
 	// SingleSession, on by default, allows one live session per tool, for applications
 	// that allow one session per user.
 	SingleSession *bool `json:"single_session,omitempty"`
+}
+
+// CognitoLogin names the Amazon Cognito user pool and public app client of an application
+// whose login is Cognito. The client must allow USER_SRP_AUTH and have no client secret.
+type CognitoLogin struct {
+	UserPoolID string `json:"user_pool_id"`
+	ClientID   string `json:"client_id"`
+}
+
+// Region returns the AWS region of the user pool (the part of its id before "_").
+func (c CognitoLogin) Region() string {
+	region, _, _ := strings.Cut(c.UserPoolID, "_")
+	return region
+}
+
+// PoolName returns the part of the user pool id after "_", which SRP signs.
+func (c CognitoLogin) PoolName() string {
+	_, name, _ := strings.Cut(c.UserPoolID, "_")
+	return name
+}
+
+// StoredValue is one more value the application's pages keep in local or session storage.
+// Value is a template: TokenPlaceholder, SignedInAtMsPlaceholder and ExpiresInPlaceholder
+// are replaced, everything else is literal.
+type StoredValue struct {
+	Storage string `json:"storage"`
+	Key     string `json:"key"`
+	Value   string `json:"value"`
+}
+
+// StoredValueVars are the values a StoredValue template is rendered with.
+type StoredValueVars struct {
+	Token      string
+	SignedInAt time.Time
+	ExpiresIn  time.Duration
+}
+
+// Render replaces the template variables in one pass, so text inside the token is never
+// expanded again.
+func (v StoredValue) Render(vars StoredValueVars) string {
+	return strings.NewReplacer(
+		TokenPlaceholder, vars.Token,
+		SignedInAtMsPlaceholder, strconv.FormatInt(vars.SignedInAt.UnixMilli(), 10),
+		ExpiresInPlaceholder, strconv.FormatInt(int64(vars.ExpiresIn/time.Second), 10),
+	).Replace(v.Value)
+}
+
+// templateVariable matches a ${...} reference in a stored value template.
+var templateVariable = regexp.MustCompile(`\$\{[^}]*\}`)
+
+// cognitoPoolID is <region>_<id>. China regions use another endpoint suffix and are refused.
+var cognitoPoolID = regexp.MustCompile(`^[a-z]{2}(-[a-z]+)+-[0-9]+_[A-Za-z0-9]+$`)
+
+// cognitoClientID is a Cognito app client id.
+var cognitoClientID = regexp.MustCompile(`^[a-z0-9]+$`)
+
+// CanSignOut reports whether a session can be ended by a call: the sign-out path, or
+// Cognito's RevokeToken.
+func (r FormRecipe) CanSignOut() bool {
+	return r.SignOutPath != "" || r.Cognito != nil
+}
+
+// BoundsTokenLife reports whether the token itself must expire within max_token_life. It is
+// so when nothing signs it out, and always for Cognito: revoking a Cognito token does not stop
+// an application that checks the token's signature and expiry by itself.
+func (r FormRecipe) BoundsTokenLife() bool {
+	return r.SignOutPath == "" || r.Cognito != nil
+}
+
+// UsesExpiresIn reports whether an extra stored value needs the token's lifetime.
+func (r FormRecipe) UsesExpiresIn() bool {
+	for _, v := range r.TokenStorageExtra {
+		if strings.Contains(v.Value, ExpiresInPlaceholder) {
+			return true
+		}
+	}
+	return false
 }
 
 // MaxSessionDuration returns the effective session bound.
@@ -148,7 +251,11 @@ func (r *FormRecipe) UnmarshalJSON(data []byte) error {
 }
 
 func (r FormRecipe) Validate() error {
-	if err := r.validateLogin(); err != nil {
+	if r.Cognito != nil {
+		if err := r.validateCognito(); err != nil {
+			return err
+		}
+	} else if err := r.validateLogin(); err != nil {
 		return err
 	}
 	if err := r.validateSession(); err != nil {
@@ -203,6 +310,27 @@ func (r FormRecipe) validateLogin() error {
 	return nil
 }
 
+func (r FormRecipe) validateCognito() error {
+	c := r.Cognito
+	if len(c.UserPoolID) > maxCognitoPoolIDLen || !cognitoPoolID.MatchString(c.UserPoolID) || strings.HasPrefix(c.UserPoolID, "cn-") {
+		return errors.New("cognito user_pool_id must be <region>_<id> (e.g. eu-west-1_AbCdEf123), outside the China regions")
+	}
+	if len(c.ClientID) > maxCognitoClientIDLen || !cognitoClientID.MatchString(c.ClientID) {
+		return errors.New("cognito client_id must be lower-case letters and digits")
+	}
+	if r.LoginPagePath != "" || len(r.HiddenFields) > 0 || r.LoginPostPath != "" || r.LoginFormat != "" ||
+		r.UsernameField != "" || r.PasswordField != "" || r.TokenJSONField != "" || r.LoginHost != "" {
+		return errors.New("a cognito sign-in takes no login_*, hidden_fields, username_field, password_field, token_json_field or login_host")
+	}
+	if r.SignOutPath != "" {
+		return errors.New("a cognito sign-in signs out with RevokeToken and takes no sign_out_path")
+	}
+	if r.SessionKind != SessionKindToken {
+		return errors.New("a cognito sign-in requires the token session kind")
+	}
+	return nil
+}
+
 func (r FormRecipe) validateSession() error {
 	switch r.SessionKind {
 	case SessionKindCookie:
@@ -231,7 +359,7 @@ func (r FormRecipe) validateCookieSession() error {
 	if r.SignOutPath == "" {
 		return errors.New("the cookie session kind requires sign_out_path")
 	}
-	if r.TokenJSONField != "" || r.TokenStorage != "" || r.TokenStorageValue != "" || r.TokenHeader != "" || r.MaxTokenLife != "" {
+	if r.TokenJSONField != "" || r.TokenStorage != "" || r.TokenStorageValue != "" || r.TokenHeader != "" || r.MaxTokenLife != "" || len(r.TokenStorageExtra) > 0 {
 		return errors.New("token_* and max_token_life settings are only valid with the token session kind")
 	}
 	return nil
@@ -241,7 +369,7 @@ func (r FormRecipe) validateTokenSession() error {
 	if len(r.SessionCookies) > 0 {
 		return errors.New("session_cookies is only valid with the cookie session kind")
 	}
-	if !validJSONFieldPath(r.TokenJSONField) {
+	if r.Cognito == nil && !validJSONFieldPath(r.TokenJSONField) {
 		return errors.New("the token session kind requires token_json_field, a dotted path of field names")
 	}
 	area, key := r.TokenStorageParts()
@@ -268,6 +396,36 @@ func (r FormRecipe) validateTokenSession() error {
 	}
 	if strings.Count(template, TokenPlaceholder) != 1 || strings.ContainsFunc(template, isControl) {
 		return fmt.Errorf("token_header's template must contain %s exactly once and no control characters", TokenPlaceholder)
+	}
+	return r.validateStoredValues(area, key)
+}
+
+// validateStoredValues checks the extra stored values against each other and the primary
+// token storage (primaryArea, primaryKey).
+func (r FormRecipe) validateStoredValues(primaryArea, primaryKey string) error {
+	if len(r.TokenStorageExtra) > MaxStoredValues {
+		return fmt.Errorf("token_storage_extra takes at most %d values", MaxStoredValues)
+	}
+	seen := map[string]bool{primaryArea + ":" + primaryKey: true}
+	for _, v := range r.TokenStorageExtra {
+		if v.Storage != TokenStorageLocal && v.Storage != TokenStorageSession {
+			return errors.New("token_storage_extra storage must be local or session")
+		}
+		if v.Key == "" || len(v.Key) > MaxStoredValueKey || strings.ContainsFunc(v.Key, isControlOrSpace) {
+			return fmt.Errorf("token_storage_extra keys must be 1 to %d characters, without spaces or control characters", MaxStoredValueKey)
+		}
+		if seen[v.Storage+":"+v.Key] {
+			return errors.New("token_storage_extra must not repeat a key, nor the token_storage key")
+		}
+		seen[v.Storage+":"+v.Key] = true
+		if len(v.Value) > MaxStoredValueLength || strings.ContainsFunc(v.Value, isControl) {
+			return fmt.Errorf("token_storage_extra values must be at most %d characters, without control characters", MaxStoredValueLength)
+		}
+		for _, ref := range templateVariable.FindAllString(v.Value, -1) {
+			if ref != TokenPlaceholder && ref != SignedInAtMsPlaceholder && ref != ExpiresInPlaceholder {
+				return fmt.Errorf("token_storage_extra values may use only %s, %s and %s", TokenPlaceholder, SignedInAtMsPlaceholder, ExpiresInPlaceholder)
+			}
+		}
 	}
 	return nil
 }
