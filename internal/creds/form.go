@@ -419,8 +419,8 @@ func (r FormRecipe) validateStoredValues(primaryArea, primaryKey string) error {
 			return errors.New("token_storage_extra must not repeat a key, nor the token_storage key")
 		}
 		seen[v.Storage+":"+v.Key] = true
-		if len(v.Value) > MaxStoredValueLength || strings.ContainsFunc(v.Value, isControl) {
-			return fmt.Errorf("token_storage_extra values must be at most %d characters, without control characters", MaxStoredValueLength)
+		if v.Value == "" || len(v.Value) > MaxStoredValueLength || strings.ContainsFunc(v.Value, isControl) {
+			return fmt.Errorf("token_storage_extra values must be 1 to %d characters, without control characters", MaxStoredValueLength)
 		}
 		if strings.Count(v.Value, TokenPlaceholder) > 1 {
 			return fmt.Errorf("token_storage_extra values may contain %s at most once", TokenPlaceholder)

@@ -92,6 +92,7 @@ func TestStoredValueRules(t *testing.T) {
 		"value with newline":  {{Storage: "local", Key: "k", Value: "a\nb"}},
 		"unknown variable":    {{Storage: "local", Key: "k", Value: "${password}"}},
 		"token twice":         {{Storage: "local", Key: "k", Value: "${token}${token}"}},
+		"empty value":         {{Storage: "local", Key: "k", Value: ""}},
 		"misspelt variable":   {{Storage: "local", Key: "k", Value: "${expires}"}},
 	}
 	for name, extra := range tests {
