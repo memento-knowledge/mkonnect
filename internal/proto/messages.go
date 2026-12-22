@@ -182,13 +182,24 @@ type WebSignInResultMsg struct {
 }
 
 // WebSession is a signed-in session in the shape a browser loads: the named cookies
-// (Playwright storageState cookies) or one token and where the page keeps it.
+// (Playwright storageState cookies) or one token and where the page keeps it. Stored are
+// more values a token session's pages keep next to the token; a platform that does not
+// know the field ignores it and still loads the token.
 type WebSession struct {
-	Kind    string      `json:"kind"` // "cookie" | "token"
-	Cookies []WebCookie `json:"cookies,omitempty"`
-	Storage string      `json:"storage,omitempty"` // "local" | "session" | "cookie"
-	Key     string      `json:"key,omitempty"`
-	Value   string      `json:"value,omitempty"`
+	Kind    string           `json:"kind"` // "cookie" | "token"
+	Cookies []WebCookie      `json:"cookies,omitempty"`
+	Storage string           `json:"storage,omitempty"` // "local" | "session" | "cookie"
+	Key     string           `json:"key,omitempty"`
+	Value   string           `json:"value,omitempty"`
+	Stored  []WebStoredValue `json:"stored,omitempty"`
+}
+
+// WebStoredValue is one more value of a token session, for local or session storage. A
+// value may carry the token: treat it as a credential.
+type WebStoredValue struct {
+	Storage string `json:"storage"` // "local" | "session"
+	Key     string `json:"key"`
+	Value   string `json:"value"`
 }
 
 // WebCookie is one cookie in Playwright storageState form. Expires is Unix seconds, or

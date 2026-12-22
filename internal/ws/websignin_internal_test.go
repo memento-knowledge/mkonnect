@@ -288,3 +288,47 @@ func TestTestConnectionIsSuspendedByTheCriticalPatchGate(t *testing.T) {
 		t.Fatal("a suspended connector must not post the password")
 	}
 }
+
+func TestWireSessionRendersTheExtraStoredValues(t *testing.T) {
+	recipe := creds.FormRecipe{
+		SessionKind:  creds.SessionKindToken,
+		TokenStorage: "local:app.access",
+		TokenStorageExtra: []creds.StoredValue{
+			{Storage: "local", Key: "app.client", Value: "client-1"},
+			{Storage: "local", Key: "app.signed_in", Value: "${signed_in_at_ms}"},
+			{Storage: "session", Key: "app.ttl", Value: "${expires_in}"},
+			{Storage: "local", Key: "app.copy", Value: `{"t":"${token}"}`},
+		},
+	}
+	at := time.UnixMilli(1700000000123)
+	sess := &websignin.Session{Kind: creds.SessionKindToken, Token: "tok", SignedInAt: at, TokenExpiry: at.Add(86400 * time.Second)}
+	got := wireSession(recipe, sess)
+	if got.Storage != "local" || got.Key != "app.access" || got.Value != "tok" {
+		t.Fatalf("the primary token changed: %+v", got)
+	}
+	want := []proto.WebStoredValue{
+		{Storage: "local", Key: "app.client", Value: "client-1"},
+		{Storage: "local", Key: "app.signed_in", Value: "1700000000123"},
+		{Storage: "session", Key: "app.ttl", Value: "86400"},
+		{Storage: "local", Key: "app.copy", Value: `{"t":"tok"}`},
+	}
+	if len(got.Stored) != len(want) {
+		t.Fatalf("stored = %+v", got.Stored)
+	}
+	for i := range want {
+		if got.Stored[i] != want[i] {
+			t.Fatalf("stored[%d] = %+v, want %+v", i, got.Stored[i], want[i])
+		}
+	}
+}
+
+func TestWireSessionOmitsStoredWhenNone(t *testing.T) {
+	recipe := creds.FormRecipe{SessionKind: creds.SessionKindToken, TokenStorage: "local:k"}
+	raw, err := json.Marshal(wireSession(recipe, &websignin.Session{Kind: creds.SessionKindToken, Token: "tok"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "stored") {
+		t.Fatalf("an older platform must see the same session shape: %s", raw)
+	}
+}
