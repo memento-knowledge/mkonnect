@@ -104,7 +104,7 @@ A `web_sign_in` or `web_sign_out` whose `tool` or `owner` is malformed is droppe
 | `expired` | `reply_by` is missing, unparseable or past, or `max_seconds` is not above 0. |
 | `upstream_unreachable` | The application could not be reached. |
 | `upstream_error` | Any other transport failure, an answer of `429` or `5xx`, an oversized answer, a failed sign-out, a session file that could not be written, or a sign-in that ended while the tool's credential was changed. |
-| `tool_not_configured` | No sign-in-only tool of that name on this connector. With Amazon Cognito: the app client does not allow this sign-in (SRP not allowed, a client secret, an unknown pool or client, or token revocation off at sign-out). |
+| `tool_not_configured` | No sign-in-only tool of that name on this connector. With Amazon Cognito: the app client does not allow this sign-in (SRP not allowed, a client secret, or an unknown pool or client). |
 | `session_lost` | The connector restarted, so it no longer holds this owner's session values; the kept entry ends at `expires_at`. |
 | `connector_busy` | Both sign-in slots are in use, or the connector is shutting down. |
 | `critical_patch_required` | The connector has suspended sign-ins pending a critical security update. |

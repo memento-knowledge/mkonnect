@@ -62,7 +62,8 @@ const (
 
 // Session lifetime bounds. The maxima are guardrails, not tuning knobs: a session held by
 // a browser outside this connector must end soon, and a token the connector cannot revoke
-// must not outlive a day. They are deliberately not configurable.
+// must not outlive a day (plus two minutes of clock skew, websignin.tokenLifeClockSkew).
+// They are deliberately not configurable.
 const (
 	DefaultMaxSession = 60 * time.Minute
 	MaxMaxSession     = 4 * time.Hour
@@ -420,6 +421,9 @@ func (r FormRecipe) validateStoredValues(primaryArea, primaryKey string) error {
 		seen[v.Storage+":"+v.Key] = true
 		if len(v.Value) > MaxStoredValueLength || strings.ContainsFunc(v.Value, isControl) {
 			return fmt.Errorf("token_storage_extra values must be at most %d characters, without control characters", MaxStoredValueLength)
+		}
+		if strings.Count(v.Value, TokenPlaceholder) > 1 {
+			return fmt.Errorf("token_storage_extra values may contain %s at most once", TokenPlaceholder)
 		}
 		for _, ref := range templateVariable.FindAllString(v.Value, -1) {
 			if ref != TokenPlaceholder && ref != SignedInAtMsPlaceholder && ref != ExpiresInPlaceholder {

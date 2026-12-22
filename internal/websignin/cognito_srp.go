@@ -80,11 +80,7 @@ func newSRPClient(random io.Reader) (*srpClient, error) {
 
 // srpClientFrom builds the exchange from a given secret (tests use a fixed one).
 func srpClientFrom(a *big.Int) (*srpClient, error) {
-	A := new(big.Int).Exp(srpG, a, srpN)
-	if A.Sign() == 0 {
-		return nil, errSRPChallenge
-	}
-	return &srpClient{a: a, A: A}, nil
+	return &srpClient{a: a, A: new(big.Int).Exp(srpG, a, srpN)}, nil
 }
 
 // srpAHex is SRP_A as Cognito expects it: lower-case hexadecimal, no padding.
@@ -140,11 +136,19 @@ func (ch srpChallenge) parse() (*big.Int, []byte, error) {
 		len(ch.SecretBlock) == 0 || len(ch.SecretBlock) > maxSRPSecretBlock {
 		return nil, nil, errSRPChallenge
 	}
-	if _, err := hex.DecodeString(padHexString(ch.SaltHex)); err != nil {
+	if !isHexDigits(ch.SaltHex) {
+		return nil, nil, errSRPChallenge
+	}
+	// Hex digits only: SetString would also take a sign, and a negative B has no padded
+	// hexadecimal form.
+	if !isHexDigits(ch.BHex) {
 		return nil, nil, errSRPChallenge
 	}
 	B, ok := new(big.Int).SetString(ch.BHex, 16)
-	if !ok || new(big.Int).Mod(B, srpN).Sign() == 0 {
+	if !ok {
+		return nil, nil, errSRPChallenge
+	}
+	if new(big.Int).Mod(B, srpN).Sign() == 0 {
 		return nil, nil, errSRPChallenge
 	}
 	block, err := base64.StdEncoding.DecodeString(ch.SecretBlock)
@@ -181,6 +185,13 @@ func hexBytes(h string) []byte {
 		panic("web sign-in: invalid hex in SRP: " + err.Error())
 	}
 	return b
+}
+
+// isHexDigits reports whether h is non-empty and only hexadecimal digits.
+func isHexDigits(h string) bool {
+	return h != "" && !strings.ContainsFunc(h, func(r rune) bool {
+		return !strings.ContainsRune("0123456789abcdefABCDEF", r)
+	})
 }
 
 func mustHexInt(h string) *big.Int {

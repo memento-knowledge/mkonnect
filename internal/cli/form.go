@@ -72,10 +72,10 @@ func defineFormRecipeFlags(fs *flag.FlagSet) *formRecipeFlags {
 	f := &formRecipeFlags{
 		loginPagePath:     fs.String("login-page-path", "", "form: page fetched first to copy --hidden-fields from (optional)"),
 		hiddenFields:      fs.String("hidden-fields", "", "form: comma-separated hidden form fields copied from the login page (e.g. an anti-forgery token)"),
-		loginPostPath:     fs.String("login-post-path", "", "form: path the login is POSTed to (required)"),
-		loginFormat:       fs.String("login-format", "", "form: login body format, form or json (required)"),
-		usernameField:     fs.String("username-field", "", "form: login field that carries the username (required)"),
-		passwordField:     fs.String("password-field", "", "form: login field that carries the password (required)"),
+		loginPostPath:     fs.String("login-post-path", "", "form: path the login is POSTed to (required without --cognito-user-pool-id)"),
+		loginFormat:       fs.String("login-format", "", "form: login body format, form or json (required without --cognito-user-pool-id)"),
+		usernameField:     fs.String("username-field", "", "form: login field that carries the username (required without --cognito-user-pool-id)"),
+		passwordField:     fs.String("password-field", "", "form: login field that carries the password (required without --cognito-user-pool-id)"),
 		sessionKind:       fs.String("session-kind", "", "form: what a sign-in returns, cookie or token (required)"),
 		sessionCookies:    fs.String("session-cookies", "", "form, cookie kind: comma-separated session cookie names to return"),
 		tokenJSONField:    fs.String("token-json-field", "", "form, token kind: dotted path of the token in the login answer (e.g. data.token)"),
@@ -209,7 +209,7 @@ func droppedRecipeSettings(old, new *creds.FormRecipe) []string {
 	check("sign-out-path", old.SignOutPath, new.SignOutPath)
 	check("max-session", old.MaxSession, new.MaxSession)
 	check("max-token-life", old.MaxTokenLife, new.MaxTokenLife)
-	check("token-storage-extra", storedValuesText(old.TokenStorageExtra), storedValuesText(new.TokenStorageExtra))
+	dropped = append(dropped, droppedStoredValues(old.TokenStorageExtra, new.TokenStorageExtra)...)
 	if old.Cognito != nil && new.Cognito == nil {
 		dropped = append(dropped, "cognito-user-pool-id")
 	}
@@ -219,11 +219,18 @@ func droppedRecipeSettings(old, new *creds.FormRecipe) []string {
 	return dropped
 }
 
-// storedValuesText joins stored values for comparison.
-func storedValuesText(values []creds.StoredValue) string {
-	parts := make([]string, 0, len(values))
-	for _, v := range values {
-		parts = append(parts, v.Storage+":"+v.Key+"="+v.Value)
+// droppedStoredValues names each extra stored value whose storage:key the new recipe no
+// longer has, as "token-storage-extra <storage>:<key>".
+func droppedStoredValues(old, new []creds.StoredValue) []string {
+	kept := map[string]bool{}
+	for _, v := range new {
+		kept[v.Storage+":"+v.Key] = true
 	}
-	return strings.Join(parts, "\n")
+	var dropped []string
+	for _, v := range old {
+		if !kept[v.Storage+":"+v.Key] {
+			dropped = append(dropped, "token-storage-extra "+v.Storage+":"+v.Key)
+		}
+	}
+	return dropped
 }

@@ -632,8 +632,11 @@ unset TOOL_TOKEN
 ```
 
 - **Requirements on the app client:** `USER_SRP_AUTH` allowed, no client secret (a client with one
-  is refused with `tool_not_configured`), token revocation on (the default; without it the
-  sign-out fails with `tool_not_configured`). The account must need no second factor
+  is refused with `tool_not_configured`), token revocation on (the default; without it every
+  sign-out fails: the platform and the test connection see `upstream_error`, and the connector's
+  log names the cause, `tool_not_configured`). Cognito also hands back a refresh token, which the
+  connector revokes at sign-out; if it ever does not, the connector logs a warning, and the token
+  stays valid until its `exp`. The account must need no second factor
   (`second_factor_required`) and must not be waiting for a new password (`credential_rejected`).
 - **Token lifetime.** Revoking a token stops Cognito from accepting it, but an application that
   checks a token's signature and `exp` by itself may keep accepting it until `exp`. So a Cognito
@@ -652,7 +655,8 @@ unset TOOL_TOKEN
   the page keeps it, and the `--token-storage-extra` values. No other part of any answer is kept, and a session that contains the password
   (plain, URL-encoded or base64) is refused (`credential_reflected`).
 - **How long.** A session ends at the earliest of the platform's limit, `--max-session` and, for a
-  JWT, its `exp`. At that time the connector signs it out (when there is a sign-out path).
+  JWT, its `exp`. At that time the connector signs it out (when there is a sign-out path, or with
+  Amazon Cognito's `RevokeToken`).
 - **One at a time.** With `--single-session` (the default), a sign-in from another owner while a
   session is live is refused with `account_busy` and that session's expiry. A retry from the same
   owner gets the same session back, ending at the earlier of its expiry and the new request's limit.
@@ -677,7 +681,7 @@ unset TOOL_TOKEN
 
 `config set` replaces the whole entry. When you rotate the password, pass every recipe flag
 again; the command warns about each optional setting (for example `--sign-out-path` or
-`--max-session`) that the new command would clear.
+`--max-session`, or each `--token-storage-extra` key) that the new command would clear.
 
 > **Upgrade and rollback.** A credentials file with a `form` entry needs this release or later.
 > One whose recipe has `cognito` or `token_storage_extra` needs the release that added them.

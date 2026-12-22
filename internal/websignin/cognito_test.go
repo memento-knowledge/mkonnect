@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -311,7 +312,7 @@ func TestCognitoSignOutErrors(t *testing.T) {
 	}{
 		{"revocation turned off", excUnsupportedOp, 0, CodeToolNotConfigured},
 		{"unsupported token type", excUnsupportedTokenTyp, 0, CodeToolNotConfigured},
-		{"token already unknown", excNotAuthorized, 0, ""},
+		{"not authorized fails closed", excNotAuthorized, 0, CodeUpstreamError},
 		{"server error", "InternalErrorException", http.StatusInternalServerError, CodeUpstreamError},
 		{"unknown exception", "SomethingElseException", 0, CodeUpstreamError},
 	}
@@ -385,6 +386,32 @@ func TestCognitoSignInLogsNoSecret(t *testing.T) {
 	}
 }
 
+func TestCognitoFailedSignInsLogNoSecret(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	for _, setup := range []func(*cognitoStub, *creds.Credential){
+		func(_ *cognitoStub, c *creds.Credential) { c.Token = "another-password-0123" },
+		func(s *cognitoStub, _ *creds.Credential) {
+			s.initiateFault, s.initiateMessage = excNotAuthorized, "Unable to verify secret hash"
+		},
+		func(s *cognitoStub, _ *creds.Credential) { s.appRefuses = true },
+		func(_ *cognitoStub, c *creds.Credential) { c.Form.MaxTokenLife = "" },
+	} {
+		h, stub := cognitoHarness(t, 24*time.Hour)
+		cred := cognitoCred(nil)
+		setup(stub, &cred)
+		if _, err := signIn(h, cred); err == nil {
+			t.Fatal("expected the sign-in to fail")
+		}
+		if leaks(buf.String(), testPassword, "another-password-0123", stub.accessToken, testRefreshToken) {
+			t.Fatal("a log line carries a secret")
+		}
+	}
+}
+
 func TestExpiresInNeedsAJWT(t *testing.T) {
 	h := newHarness(t, nil)
 	const opaque = "opaque-session-token-0123456789"
@@ -414,4 +441,35 @@ func leaks(text string, secrets ...string) bool {
 		}
 	}
 	return false
+}
+
+// test_connection signs in through Cognito and revokes; a sign-out the client cannot do is
+// reported, with its cause in the log only.
+func TestCognitoTestConnection(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		fault  string
+		wantOK bool
+	}{{"revoked", "", true}, {"revocation turned off", excUnsupportedOp, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, stub := cognitoHarness(t, 24*time.Hour)
+			stub.revokeFault = tc.fault
+			h.signer.now = time.Now
+			table, err := NewTable(h.signer, &fakeSource{m: map[string]creds.Credential{"webapp": cognitoCred(nil)}}, filepath.Join(t.TempDir(), "web-sessions.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { table.Shutdown(5 * time.Second) })
+			_, terr := table.Test(context.Background(), "webapp", time.Now().Add(10*time.Second))
+			if tc.wantOK != (terr == nil) {
+				t.Fatalf("got %v", terr)
+			}
+			if !tc.wantOK && terr.Code != CodeUpstreamError {
+				t.Fatalf("a failed sign-out is upstream_error at the table, got %s", terr.Code)
+			}
+			if got := stub.revokedTokens(); len(got) != 1 {
+				t.Fatalf("expected one revocation, got %d", len(got))
+			}
+		})
+	}
 }

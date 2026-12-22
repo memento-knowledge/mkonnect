@@ -91,6 +91,7 @@ func TestStoredValueRules(t *testing.T) {
 		"value too long":      {{Storage: "local", Key: "k", Value: strings.Repeat("v", creds.MaxStoredValueLength+1)}},
 		"value with newline":  {{Storage: "local", Key: "k", Value: "a\nb"}},
 		"unknown variable":    {{Storage: "local", Key: "k", Value: "${password}"}},
+		"token twice":         {{Storage: "local", Key: "k", Value: "${token}${token}"}},
 		"misspelt variable":   {{Storage: "local", Key: "k", Value: "${expires}"}},
 	}
 	for name, extra := range tests {

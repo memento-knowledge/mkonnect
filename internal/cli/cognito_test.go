@@ -99,6 +99,26 @@ func TestConfigSetCognitoRejections(t *testing.T) {
 	})
 }
 
+func TestConfigSetWarnsForEachDroppedStoredValue(t *testing.T) {
+	t.Setenv("CREDS_FILE", filepath.Join(t.TempDir(), "credentials.json"))
+	var out bytes.Buffer
+	if err := cli.Run(cognitoFormArgs(), strings.NewReader(cliFormPassword), &out); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	// The rotation keeps app.client and loses app.signed_in.
+	args := removeFlag(cognitoFormArgs(), "--token-storage-extra")
+	args = replaceArg(args, "local:app.signed_in=${signed_in_at_ms}", "local:app.client=0a1b2c3d4e5f6g7h8i9j")
+	args = removeFlag(args, "--token-storage-extra")
+	args = append(args, "--token-storage-extra", "local:app.client=0a1b2c3d4e5f6g7h8i9j")
+	if err := cli.Run(args, strings.NewReader(cliFormPassword), &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "token-storage-extra local:app.signed_in") || strings.Contains(out.String(), "local:app.client") {
+		t.Fatalf("expected a warning naming only the dropped value:\n%s", out.String())
+	}
+}
+
 func TestConfigSetWarnsWhenStoredValuesAreDropped(t *testing.T) {
 	t.Setenv("CREDS_FILE", filepath.Join(t.TempDir(), "credentials.json"))
 	var out bytes.Buffer

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -116,18 +117,14 @@ func (r *run) cognitoAuthenticate(ctx context.Context) (*cognitoAuthResult, *Err
 }
 
 // cognitoSignOut revokes the refresh token, and with it the access tokens issued with it.
-// Without a refresh token there is nothing to revoke: the token is bounded by
-// max_token_life all the same.
+// Without a refresh token there is nothing to revoke: the token stays valid until its exp,
+// which max_token_life bounds.
 func (r *run) cognitoSignOut(ctx context.Context, sess *Session) *Error {
 	if sess.refreshToken == "" {
+		slog.Warn("web sign-in: no refresh token to revoke; the token stays valid until its expiry")
 		return nil
 	}
-	err := r.cognitoCall(ctx, "RevokeToken", map[string]any{"Token": sess.refreshToken, "ClientId": r.recipe.Cognito.ClientID}, nil)
-	if err != nil && err.Code == CodeCredentialRejected {
-		// A refresh token Cognito no longer knows is already ended.
-		return nil
-	}
-	return err
+	return r.cognitoCall(ctx, "RevokeToken", map[string]any{"Token": sess.refreshToken, "ClientId": r.recipe.Cognito.ClientID}, nil)
 }
 
 // cognitoCall posts one Cognito API call and decodes a 200 answer into out. An error answer
@@ -207,9 +204,9 @@ func revokeError(f cognitoFault) *Error {
 	case excUnsupportedOp, excUnsupportedTokenTyp:
 		// Token revocation is turned off for the app client.
 		return codeErr(CodeToolNotConfigured)
-	case excNotAuthorized:
-		return codeErr(CodeCredentialRejected)
 	default:
+		// Anything else, NotAuthorizedException included (RevokeToken does not document
+		// it), fails closed: the session is kept as not signed out.
 		return codeErr(CodeUpstreamError)
 	}
 }
