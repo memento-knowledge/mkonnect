@@ -28,6 +28,9 @@ const (
 	maxSignInBodyBytes = 1 << 20
 	// maxSignInRedirects caps the redirects the login request follows.
 	maxSignInRedirects = 5
+	// tokenLifeClockSkew is how far a token's exp may exceed max_token_life, for a connector
+	// clock slightly behind the issuer's.
+	tokenLifeClockSkew = 2 * time.Minute
 )
 
 const userAgent = "mkonnect-web-sign-in"
@@ -43,6 +46,21 @@ type Session struct {
 	// (zero otherwise). test_connection logs it so an operator sees how long a copied
 	// token would remain usable.
 	TokenLifetime time.Duration
+	// SignedInAt is when the sign-in started, and TokenExpiry a JWT token's exp (zero
+	// otherwise). Extra stored values are rendered from them.
+	SignedInAt  time.Time
+	TokenExpiry time.Time
+	// refreshToken is a Cognito refresh token, kept only to sign out. It never leaves this
+	// package.
+	refreshToken string
+}
+
+// TokenExpiresIn is how long the token stays valid after the sign-in (zero when unknown).
+func (s *Session) TokenExpiresIn() time.Duration {
+	if s.TokenExpiry.IsZero() {
+		return 0
+	}
+	return s.TokenExpiry.Sub(s.SignedInAt)
 }
 
 // Signer signs in and out with a sign-in-only tool's recipe.
@@ -96,9 +114,9 @@ func (s *Signer) SignIn(ctx context.Context, cred creds.Credential, host string,
 	return sess, nil
 }
 
-// SignOut ends a session. Without a sign-out path there is nothing to call.
+// SignOut ends a session. Without a sign-out path or Cognito there is nothing to call.
 func (s *Signer) SignOut(ctx context.Context, cred creds.Credential, sess *Session) *Error {
-	if cred.Form == nil || cred.Form.SignOutPath == "" || sess == nil {
+	if cred.Form == nil || !cred.Form.CanSignOut() || sess == nil {
 		return nil
 	}
 	origins, err := originsFor(cred)
@@ -197,6 +215,10 @@ func (r *run) checkRedirect(req *http.Request, via []*http.Request) error {
 
 // signIn performs the recipe and returns the session.
 func (r *run) signIn(ctx context.Context, maxSession time.Duration) (*Session, *Error) {
+	if r.recipe.Cognito != nil {
+		return r.cognitoSignIn(ctx, maxSession)
+	}
+	signedInAt := r.now()
 	hidden, err := r.hiddenFields(ctx)
 	if err != nil {
 		return nil, err
@@ -214,6 +236,7 @@ func (r *run) signIn(ctx context.Context, maxSession time.Duration) (*Session, *
 	if err != nil {
 		return nil, err
 	}
+	sess.SignedInAt = signedInAt
 	// From here on the application holds a session: every failure signs it out.
 	if err := r.validateSession(ctx, sess, login, maxSession); err != nil {
 		r.signOutAfterFailure(sess)
@@ -227,6 +250,7 @@ func (r *run) signIn(ctx context.Context, maxSession time.Duration) (*Session, *
 type response struct {
 	status   int
 	finalURL *url.URL
+	header   http.Header
 	body     []byte
 }
 
@@ -245,7 +269,7 @@ func (r *run) do(ctx context.Context, client *http.Client, req *http.Request) (*
 	if len(body) > maxSignInBodyBytes {
 		return nil, codeErr(CodeUpstreamError)
 	}
-	return &response{status: resp.StatusCode, finalURL: resp.Request.URL, body: body}, nil
+	return &response{status: resp.StatusCode, finalURL: resp.Request.URL, header: resp.Header, body: body}, nil
 }
 
 func classifyTransport(ctx context.Context, err error) *Error {
@@ -406,8 +430,9 @@ func (r *run) reflectsPassword(sess *Session) bool {
 }
 
 // setExpiry sets ExpiresAt to the earliest of the caller's bound, the recipe's
-// max_session and a JWT's exp, and refuses a token that could outlive max_token_life
-// with no way to sign it out.
+// max_session and a JWT's exp. It refuses a token that could outlive max_token_life when
+// the recipe bounds the token's life (no sign-out, or Cognito), and a token without exp
+// when an extra stored value needs its lifetime.
 func (r *run) setExpiry(sess *Session, maxSession time.Duration) *Error {
 	now := r.now()
 	limit := r.recipe.MaxSessionDuration()
@@ -424,12 +449,16 @@ func (r *run) setExpiry(sess *Session, maxSession time.Duration) *Error {
 			return codeErr(CodeNotSignedIn)
 		}
 		sess.TokenLifetime = exp.Sub(now)
+		sess.TokenExpiry = exp
 		if exp.Before(sess.ExpiresAt) {
 			sess.ExpiresAt = exp
 		}
 	}
-	if r.recipe.SignOutPath == "" {
-		if !isJWT || exp.Sub(now) > r.recipe.MaxTokenLifeDuration() {
+	if !isJWT && r.recipe.UsesExpiresIn() {
+		return codeErr(CodeTokenUnbounded)
+	}
+	if r.recipe.BoundsTokenLife() {
+		if !isJWT || exp.Sub(now) > r.recipe.MaxTokenLifeDuration()+tokenLifeClockSkew {
 			return codeErr(CodeTokenUnbounded)
 		}
 	}
@@ -467,6 +496,9 @@ func (r *run) presentToken(req *http.Request, sess *Session) {
 
 // signOut ends sess. A cookie session is replayed into this run's jar first.
 func (r *run) signOut(ctx context.Context, sess *Session) *Error {
+	if r.recipe.Cognito != nil {
+		return r.cognitoSignOut(ctx, sess)
+	}
 	if r.recipe.SignOutPath == "" {
 		return nil
 	}

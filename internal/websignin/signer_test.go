@@ -28,9 +28,11 @@ const (
 	appHost       = "app.example.test"
 	loginHostName = "login.example.test"
 	otherHost     = "other.example.test"
+	// cognitoHost is the Cognito API endpoint of testPoolID's region.
+	cognitoHost = "cognito-idp.eu-west-1.amazonaws.com"
 )
 
-// harness serves three TLS hosts from one test CA and dials them by name, so tests can
+// harness serves four TLS hosts from one test CA and dials them by name, so tests can
 // check which host each request reached.
 type harness struct {
 	t       *testing.T
@@ -43,14 +45,14 @@ type harness struct {
 
 func newHarness(t *testing.T, handlers map[string]http.HandlerFunc) *harness {
 	t.Helper()
-	caPEM, leaf, err := testca.GenerateCA(appHost, loginHostName, otherHost)
+	caPEM, leaf, err := testca.GenerateCA(appHost, loginHostName, otherHost, cognitoHost)
 	if err != nil {
 		t.Fatal(err)
 	}
 	pool := x509.NewCertPool()
 	pool.AppendCertsFromPEM(caPEM)
 	h := &harness{t: t, servers: map[string]*httptest.Server{}, hits: map[string][]string{}, now: time.Now()}
-	for _, host := range []string{appHost, loginHostName, otherHost} {
+	for _, host := range []string{appHost, loginHostName, otherHost, cognitoHost} {
 		host := host
 		handler := handlers[host]
 		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
