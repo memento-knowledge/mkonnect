@@ -114,7 +114,12 @@ func wireSession(recipe creds.FormRecipe, sess *websignin.Session) *proto.WebSes
 	if recipe.TokenStorageValue != "" {
 		value = strings.Replace(recipe.TokenStorageValue, creds.TokenPlaceholder, sess.Token, 1)
 	}
-	return &proto.WebSession{Kind: creds.SessionKindToken, Storage: area, Key: key, Value: value}
+	out := &proto.WebSession{Kind: creds.SessionKindToken, Storage: area, Key: key, Value: value}
+	vars := creds.StoredValueVars{Token: sess.Token, SignedInAt: sess.SignedInAt, ExpiresIn: sess.TokenExpiresIn()}
+	for _, v := range recipe.TokenStorageExtra {
+		out.Stored = append(out.Stored, proto.WebStoredValue{Storage: v.Storage, Key: v.Key, Value: v.Render(vars)})
+	}
+	return out
 }
 
 func wireCookie(ck http.Cookie) proto.WebCookie {

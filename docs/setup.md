@@ -572,10 +572,12 @@ unset TOOL_TOKEN
 | `--token-storage local:<key>\|session:<key>\|cookie:<name>` | Token kind: where the application's pages keep the token. |
 | `--token-storage-value` | Token kind: the stored value with `${token}` (default: the bare token), for pages that store, for example, a JSON object. |
 | `--token-header 'Name: template'` | Token kind: how the connector presents the token on the check and sign-out, e.g. `Authorization: Bearer ${token}`. |
+| `--token-storage-extra local:<key>=<value>\|session:<key>=<value>` | Token kind, repeatable (at most 8): one more value the application's pages keep next to the token, for example a client id or the sign-in time. The value may use `${token}`, `${signed_in_at_ms}` (the sign-in time in Unix milliseconds) and `${expires_in}` (whole seconds the token stays valid, from a JWT's `exp`; a token without `exp` is then refused with `token_unbounded`); everything else is literal. |
+| `--cognito-user-pool-id`, `--cognito-client-id` | An Amazon Cognito login in place of the login form; see [Amazon Cognito applications](#amazon-cognito-applications). |
 | `--signed-in-check-path` | A path that answers `2xx` only when signed in. No redirect is followed: a redirect to the login page means "not signed in". |
 | `--sign-out-path` | Ends a session (`POST`). Required for the cookie kind. |
 | `--max-session` | The longest a session lives. Default `60m`, at most `4h`. |
-| `--max-token-life` | The longest a token that cannot be signed out may stay valid. Token kind only. Default `--max-session`, at most `24h`; it may be shorter. Without a sign-out path, a token that is not a JWT, or whose `exp` is later than this, is refused. |
+| `--max-token-life` | The longest a token that cannot be signed out may stay valid. Token kind only. Default `--max-session`, at most `24h`; it may be shorter. Without a sign-out path, and always with Amazon Cognito, a token that is not a JWT, or whose `exp` is later than this (two minutes of clock skew allowed), is refused (`token_unbounded`). |
 | `--single-session` | On by default: one live session at a time, for applications that allow one session per user. Turn it off (`--single-session=false`) only if the application allows parallel sessions. |
 
 Paths are absolute from the origin root: the base URL's own path does not prefix them. Paths must
@@ -583,14 +585,78 @@ start with a single `/` and are taken literally: no `%` escape, backslash, `#` o
 `--signed-in-check-path` may carry a query string. `--strip-headers`, `--strip-query-params` and
 `--upstream-timeout` are refused on a sign-in-only tool, because it forwards no request.
 
+### Amazon Cognito applications
+
+Some applications sign in through an Amazon Cognito hosted login page, which cannot be scripted as
+one form `POST`. If the application's Cognito app client allows SRP sign-in (`USER_SRP_AUTH`), the
+connector can sign in through Cognito's API instead. The password is never sent, not even to
+Cognito: SRP proves it with a one-time signature. The connector keeps the access token as the
+session token and signs out with Cognito's `RevokeToken`.
+
+**Find the values.** Sign in to the application once in a browser and open a token it stores (the
+browser's developer tools, Application tab). The token's payload names the user pool in `iss`
+(`https://cognito-idp.<region>.amazonaws.com/<user pool id>`) and the app client in `client_id`.
+Note which storage keys the page keeps next to the token: those it needs to start signed in go in
+`--token-storage-extra`.
+
+**Check that the client allows SRP**, without a password: this asks Cognito for the first SRP step
+and should print `"ChallengeName":"PASSWORD_VERIFIER"`. `flow not enabled` means the application's
+owner must allow `USER_SRP_AUTH` on the client.
+
+```bash
+POOL_ID=''     # e.g. eu-west-1_AbCdEf123
+CLIENT_ID=''   # the app client id
+curl -s "https://cognito-idp.${POOL_ID%%_*}.amazonaws.com/" \
+  -H 'Content-Type: application/x-amz-json-1.1' \
+  -H 'X-Amz-Target: AWSCognitoIdentityProviderService.InitiateAuth' \
+  --data "{\"AuthFlow\":\"USER_SRP_AUTH\",\"ClientId\":\"$CLIENT_ID\",\"AuthParameters\":{\"USERNAME\":\"$TOOL_USERNAME\",\"SRP_A\":\"02\"}}" \
+  | grep -oE '"(__type|message|ChallengeName)":"[^"]*"'
+```
+
+**Configure the tool** (after the `read` block above):
+
+```bash
+printf '\n' >&2
+: "${TOOL_TOKEN:?the password is empty; run the read block again}"
+printf %s "$TOOL_TOKEN" | \
+  mkonnect_exec connector config set "$TOOL_NAME" \
+    --base-url "$TOOL_BASE_URL" \
+    --auth form --username "$TOOL_USERNAME" --token-stdin \
+    --cognito-user-pool-id "$POOL_ID" --cognito-client-id "$CLIENT_ID" \
+    --session-kind token \
+    --token-storage local:app.access_token --token-header 'Authorization: Bearer ${token}' \
+    --token-storage-extra "local:app.client_id=$CLIENT_ID" \
+    --token-storage-extra 'local:app.signed_in_at=${signed_in_at_ms}' \
+    --signed-in-check-path /api/me --max-session 60m --max-token-life 24h
+unset TOOL_TOKEN
+```
+
+- **Requirements on the app client:** `USER_SRP_AUTH` allowed, no client secret (a client with one
+  is refused with `tool_not_configured`), token revocation on (the default; without it every
+  sign-out fails: the platform and the test connection see `upstream_error`, and the connector's
+  log names the cause, `tool_not_configured`). Cognito also hands back a refresh token, which the
+  connector revokes at sign-out; if it ever does not, the connector logs a warning, and the token
+  stays valid until its `exp`. The account must need no second factor
+  (`second_factor_required`) and must not be waiting for a new password (`credential_rejected`).
+- **Token lifetime.** Revoking a token stops Cognito from accepting it, but an application that
+  checks a token's signature and `exp` by itself may keep accepting it until `exp`. So a Cognito
+  token's `exp` must fit `--max-token-life` (at most `24h`) whatever the sign-out does. Set
+  `--max-token-life` to at least the client's access-token validity, or shorten that validity.
+- **Network.** The connector calls `cognito-idp.<region>.amazonaws.com` directly over HTTPS, never
+  through an `HTTPS_PROXY`, like every sign-in request. The tool's `--ca-bundle`, if any, is also
+  trusted for that host.
+- **Platform.** The extra stored values reach the browser only with a platform that reads the
+  session's `stored` field; an older platform loads the token alone.
+
 ### Sessions
 
 - **What is returned.** A cookie session returns only the cookies named in `--session-cookies`, set
   by the tool's own hosts, with their attributes. A token session returns the one token and where
-  the page keeps it. No other part of any answer is kept, and a session that contains the password
+  the page keeps it, and the `--token-storage-extra` values. No other part of any answer is kept, and a session that contains the password
   (plain, URL-encoded or base64) is refused (`credential_reflected`).
 - **How long.** A session ends at the earliest of the platform's limit, `--max-session` and, for a
-  JWT, its `exp`. At that time the connector signs it out (when there is a sign-out path).
+  JWT, its `exp`. At that time the connector signs it out (when there is a sign-out path, or with
+  Amazon Cognito's `RevokeToken`).
 - **One at a time.** With `--single-session` (the default), a sign-in from another owner while a
   session is live is refused with `account_busy` and that session's expiry. A retry from the same
   owner gets the same session back, ending at the earlier of its expiry and the new request's limit.
@@ -615,9 +681,10 @@ start with a single `/` and are taken literally: no `%` escape, backslash, `#` o
 
 `config set` replaces the whole entry. When you rotate the password, pass every recipe flag
 again; the command warns about each optional setting (for example `--sign-out-path` or
-`--max-session`) that the new command would clear.
+`--max-session`, or each `--token-storage-extra` key) that the new command would clear.
 
 > **Upgrade and rollback.** A credentials file with a `form` entry needs this release or later.
+> One whose recipe has `cognito` or `token_storage_extra` needs the release that added them.
 > An older connector refuses the whole file: it does not start, so every tool stops, not only
 > this one, and its CLI cannot read the file either. Remove the `form` entry before rolling back
 > to an older release.

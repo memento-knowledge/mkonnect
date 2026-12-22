@@ -30,6 +30,33 @@ type formRecipeFlags struct {
 	maxSession        *string
 	maxTokenLife      *string
 	singleSession     *bool
+	cognitoPoolID     *string
+	cognitoClientID   *string
+	tokenStorageExtra storedValueFlags
+}
+
+// storedValueFlags collects the repeatable --token-storage-extra flag.
+type storedValueFlags []string
+
+func (s *storedValueFlags) String() string { return strings.Join(*s, ", ") }
+
+func (s *storedValueFlags) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
+// parse turns each "local:<key>=<value>" or "session:<key>=<value>" into a StoredValue.
+func (s storedValueFlags) parse() ([]creds.StoredValue, error) {
+	var out []creds.StoredValue
+	for _, raw := range s {
+		area, rest, okArea := strings.Cut(raw, ":")
+		key, value, okKey := strings.Cut(rest, "=")
+		if !okArea || !okKey {
+			return nil, fmt.Errorf("--token-storage-extra must be local:<key>=<value> or session:<key>=<value>")
+		}
+		out = append(out, creds.StoredValue{Storage: strings.TrimSpace(area), Key: strings.TrimSpace(key), Value: value})
+	}
+	return out, nil
 }
 
 // formFlagNames lists the recipe flags, to refuse them without --auth form.
@@ -38,16 +65,17 @@ var formFlagNames = []string{
 	"password-field", "session-kind", "session-cookies", "token-json-field", "token-storage",
 	"token-storage-value", "token-header", "login-host", "signed-in-check-path",
 	"sign-out-path", "max-session", "max-token-life", "single-session",
+	"cognito-user-pool-id", "cognito-client-id", "token-storage-extra",
 }
 
 func defineFormRecipeFlags(fs *flag.FlagSet) *formRecipeFlags {
-	return &formRecipeFlags{
+	f := &formRecipeFlags{
 		loginPagePath:     fs.String("login-page-path", "", "form: page fetched first to copy --hidden-fields from (optional)"),
 		hiddenFields:      fs.String("hidden-fields", "", "form: comma-separated hidden form fields copied from the login page (e.g. an anti-forgery token)"),
-		loginPostPath:     fs.String("login-post-path", "", "form: path the login is POSTed to (required)"),
-		loginFormat:       fs.String("login-format", "", "form: login body format, form or json (required)"),
-		usernameField:     fs.String("username-field", "", "form: login field that carries the username (required)"),
-		passwordField:     fs.String("password-field", "", "form: login field that carries the password (required)"),
+		loginPostPath:     fs.String("login-post-path", "", "form: path the login is POSTed to (required without --cognito-user-pool-id)"),
+		loginFormat:       fs.String("login-format", "", "form: login body format, form or json (required without --cognito-user-pool-id)"),
+		usernameField:     fs.String("username-field", "", "form: login field that carries the username (required without --cognito-user-pool-id)"),
+		passwordField:     fs.String("password-field", "", "form: login field that carries the password (required without --cognito-user-pool-id)"),
 		sessionKind:       fs.String("session-kind", "", "form: what a sign-in returns, cookie or token (required)"),
 		sessionCookies:    fs.String("session-cookies", "", "form, cookie kind: comma-separated session cookie names to return"),
 		tokenJSONField:    fs.String("token-json-field", "", "form, token kind: dotted path of the token in the login answer (e.g. data.token)"),
@@ -60,7 +88,11 @@ func defineFormRecipeFlags(fs *flag.FlagSet) *formRecipeFlags {
 		maxSession:        fs.String("max-session", "", "form: longest session, a duration up to 4h (default 60m)"),
 		maxTokenLife:      fs.String("max-token-life", "", "form: longest life of a token that cannot be signed out, up to 24h (default --max-session)"),
 		singleSession:     fs.Bool("single-session", true, "form: allow one live session at a time (default true; set false only if the application allows parallel sessions)"),
+		cognitoPoolID:     fs.String("cognito-user-pool-id", "", "form, Amazon Cognito: user pool id, <region>_<id>; signs in with SRP in place of a login form"),
+		cognitoClientID:   fs.String("cognito-client-id", "", "form, Amazon Cognito: public app client id that allows USER_SRP_AUTH"),
 	}
+	fs.Var(&f.tokenStorageExtra, "token-storage-extra", "form, token kind: one more stored value, local:<key>=<value> or session:<key>=<value>, with ${token}, ${signed_in_at_ms} or ${expires_in} (repeatable)")
+	return f
 }
 
 // build returns the recipe for --auth form, or nil for any other mode. A recipe flag used
@@ -73,6 +105,10 @@ func (f *formRecipeFlags) build(fs *flag.FlagSet, auth string) (*creds.FormRecip
 		return nil, nil
 	}
 	single := *f.singleSession
+	extra, err := f.tokenStorageExtra.parse()
+	if err != nil {
+		return nil, err
+	}
 	r := &creds.FormRecipe{
 		LoginPagePath:     strings.TrimSpace(*f.loginPagePath),
 		HiddenFields:      splitCommaList(*f.hiddenFields),
@@ -92,6 +128,11 @@ func (f *formRecipeFlags) build(fs *flag.FlagSet, auth string) (*creds.FormRecip
 		MaxSession:        strings.TrimSpace(*f.maxSession),
 		MaxTokenLife:      strings.TrimSpace(*f.maxTokenLife),
 		SingleSession:     &single,
+		TokenStorageExtra: extra,
+	}
+	pool, client := strings.TrimSpace(*f.cognitoPoolID), strings.TrimSpace(*f.cognitoClientID)
+	if pool != "" || client != "" {
+		r.Cognito = &creds.CognitoLogin{UserPoolID: pool, ClientID: client}
 	}
 	if err := r.Validate(); err != nil {
 		return nil, fmt.Errorf("sign-in recipe: %w", err)
@@ -122,7 +163,12 @@ func printFormRecipe(w io.Writer, prefix string, r *creds.FormRecipe) {
 			fmt.Fprintf(w, prefix+"%s: %s\n", "", label, value)
 		}
 	}
-	line("login", strings.TrimSpace(r.LoginFormat+" POST "+r.LoginPostPath))
+	if r.Cognito != nil {
+		line("login", "Amazon Cognito SRP, user pool "+r.Cognito.UserPoolID)
+		line("cognito-client-id", r.Cognito.ClientID)
+	} else {
+		line("login", strings.TrimSpace(r.LoginFormat+" POST "+r.LoginPostPath))
+	}
 	line("login-page-path", r.LoginPagePath)
 	line("hidden-fields", strings.Join(r.HiddenFields, ", "))
 	line("username-field", r.UsernameField)
@@ -134,6 +180,9 @@ func printFormRecipe(w io.Writer, prefix string, r *creds.FormRecipe) {
 	line("token-storage", r.TokenStorage)
 	line("token-storage-value", r.TokenStorageValue)
 	line("token-header", r.TokenHeader)
+	for _, v := range r.TokenStorageExtra {
+		line("token-storage-extra", v.Storage+":"+v.Key+"="+v.Value)
+	}
 	line("signed-in-check-path", r.SignedInCheckPath)
 	line("sign-out-path", r.SignOutPath)
 	line("max-session", r.MaxSessionDuration().String())
@@ -160,8 +209,28 @@ func droppedRecipeSettings(old, new *creds.FormRecipe) []string {
 	check("sign-out-path", old.SignOutPath, new.SignOutPath)
 	check("max-session", old.MaxSession, new.MaxSession)
 	check("max-token-life", old.MaxTokenLife, new.MaxTokenLife)
+	dropped = append(dropped, droppedStoredValues(old.TokenStorageExtra, new.TokenStorageExtra)...)
+	if old.Cognito != nil && new.Cognito == nil {
+		dropped = append(dropped, "cognito-user-pool-id")
+	}
 	if old.SingleSession != nil && new.SingleSession == nil {
 		dropped = append(dropped, "single-session")
+	}
+	return dropped
+}
+
+// droppedStoredValues names each extra stored value whose storage:key the new recipe no
+// longer has, as "token-storage-extra <storage>:<key>".
+func droppedStoredValues(old, new []creds.StoredValue) []string {
+	kept := map[string]bool{}
+	for _, v := range new {
+		kept[v.Storage+":"+v.Key] = true
+	}
+	var dropped []string
+	for _, v := range old {
+		if !kept[v.Storage+":"+v.Key] {
+			dropped = append(dropped, "token-storage-extra "+v.Storage+":"+v.Key)
+		}
 	}
 	return dropped
 }

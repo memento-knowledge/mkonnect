@@ -83,7 +83,7 @@ A [sign-in-only tool](docs/setup.md#sign-in-only-tools) answers two message pair
 | Message | Fields |
 |---|---|
 | `web_sign_in` | `request_id`, `responder_id`, `tool`, `host` (the page host; it must be the tool's base URL host), `owner` (1 to 200 characters of `[A-Za-z0-9._-]`), `max_seconds` (above 0), `reply_by` (RFC 3339, required) |
-| `web_sign_in_result` | `request_id`, `responder_id`, then either `session_id`, `expires_at` and `session`, or `error`. `session` is `{"kind":"cookie","cookies":[...]}` (Playwright `storageState` cookies) or `{"kind":"token","storage":"local"\|"session"\|"cookie","key":...,"value":...}`. `account_busy` and `session_lost` also carry `expires_at`. |
+| `web_sign_in_result` | `request_id`, `responder_id`, then either `session_id`, `expires_at` and `session`, or `error`. `session` is `{"kind":"cookie","cookies":[...]}` (Playwright `storageState` cookies) or `{"kind":"token","storage":"local"\|"session"\|"cookie","key":...,"value":...}`, plus `"stored":[{"storage":"local"\|"session","key":...,"value":...}]` when the tool keeps more values next to the token (`--token-storage-extra`; omitted otherwise). `account_busy` and `session_lost` also carry `expires_at`. |
 | `web_sign_out` | `request_id`, `responder_id`, `tool`, and `session_id` or `owner` |
 | `web_sign_out_result` | `request_id`, `responder_id`, `ok`, and `error` when `ok` is false. Signing out a session the connector does not hold is `ok`. |
 
@@ -91,20 +91,20 @@ A `web_sign_in` or `web_sign_out` whose `tool` or `owner` is malformed is droppe
 
 | Code | Meaning |
 |---|---|
-| `credential_rejected` | The login request itself was refused (`4xx` other than `429`), or it was refused earlier and the credential has not changed and been reloaded since. A failing login page or post-login landing page is never this code. |
+| `credential_rejected` | The login request itself was refused (`4xx` other than `429`), or it was refused earlier and the credential has not changed and been reloaded since. A failing login page or post-login landing page is never this code. With Amazon Cognito: the user or password was refused, or the account needs a password reset, confirmation or a new password. |
 | `sign_in_form_changed` | The login page answered `4xx`, or a hidden field the recipe names is missing from it or appears twice with different values. |
 | `second_factor_required` | The login asks for a second factor. |
 | `not_signed_in` | The signed-in check did not answer `2xx`, a named cookie was not set, or the JWT had already expired. |
 | `host_mismatch` | `host` is not the tool's base URL host. |
 | `credential_reflected` | A cookie or token contains the password (plain, URL-encoded, base64 or inside a JWT). |
 | `token_not_found` | The login answer has no string at `--token-json-field`. |
-| `token_unbounded` | No sign-out path, and the token is not a JWT whose `exp` is within `--max-token-life`. |
+| `token_unbounded` | No sign-out path (or an Amazon Cognito login, always), and the token is not a JWT whose `exp` is within `--max-token-life`; or a `--token-storage-extra` value uses `${expires_in}` and the token has no `exp`. |
 | `account_busy` | Another owner's session is live (single-session), the same owner's sign-in is still running, or the tool has 8 sessions. |
 | `sign_in_timeout` | The sign-in ran past its 15 s budget or one second before `reply_by`. A cookie session the application had already set is signed out; a token the connector never received cannot be. |
 | `expired` | `reply_by` is missing, unparseable or past, or `max_seconds` is not above 0. |
 | `upstream_unreachable` | The application could not be reached. |
 | `upstream_error` | Any other transport failure, an answer of `429` or `5xx`, an oversized answer, a failed sign-out, a session file that could not be written, or a sign-in that ended while the tool's credential was changed. |
-| `tool_not_configured` | No sign-in-only tool of that name on this connector. |
+| `tool_not_configured` | No sign-in-only tool of that name on this connector. With Amazon Cognito: the app client does not allow this sign-in (SRP not allowed, a client secret, or an unknown pool or client). |
 | `session_lost` | The connector restarted, so it no longer holds this owner's session values; the kept entry ends at `expires_at`. |
 | `connector_busy` | Both sign-in slots are in use, or the connector is shutting down. |
 | `critical_patch_required` | The connector has suspended sign-ins pending a critical security update. |

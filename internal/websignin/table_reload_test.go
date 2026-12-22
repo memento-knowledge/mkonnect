@@ -90,3 +90,25 @@ func TestExpiryRacingAReloadSignOut(t *testing.T) {
 		}
 	}
 }
+
+// A change to the extra stored values alone ends the live session, and a session handed
+// out again keeps its sign-in time.
+func TestReloadEndsASessionWhenOnlyTheStoredValuesChange(t *testing.T) {
+	f := newTableFixture(t, nil)
+	first, err := f.table.SignIn(context.Background(), "webapp", appHost, "run-1", time.Minute, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	again, err := f.table.SignIn(context.Background(), "webapp", appHost, "run-1", time.Minute, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.SessionID != first.SessionID || !again.Session.SignedInAt.Equal(first.Session.SignedInAt) {
+		t.Fatal("the same owner gets the same session, with the same sign-in time")
+	}
+	f.source.set("webapp", tokenCred(func(r *creds.FormRecipe) {
+		r.TokenStorageExtra = []creds.StoredValue{{Storage: "local", Key: "app.client", Value: "client-2"}}
+	}))
+	f.table.Reload()
+	waitFor(t, "signed out", func() bool { return f.signOuts.Load() == 1 && !f.table.IsBusy("webapp") })
+}

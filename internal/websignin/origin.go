@@ -2,6 +2,7 @@ package websignin
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
@@ -59,6 +60,10 @@ func originsFor(cred creds.Credential) (toolOrigins, error) {
 	o.login = o.page
 	if cred.Form != nil && cred.Form.LoginHost != "" {
 		o.login = originOf(&url.URL{Scheme: base.Scheme, Host: cred.Form.LoginHost})
+	}
+	if cred.Form != nil && cred.Form.Cognito != nil {
+		// The login origin is the user pool's regional Cognito API endpoint.
+		o.login = originOf(&url.URL{Scheme: "https", Host: fmt.Sprintf(cognitoHostPattern, cred.Form.Cognito.Region())})
 	}
 	return o, nil
 }
