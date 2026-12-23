@@ -88,6 +88,15 @@ resources:
     cpu: 500m
     memory: 128Mi
 
+# How Kubernetes replaces the connector pod on an update. Empty means the Kubernetes default
+# (RollingUpdate), which starts the new pod before it stops the old one. The data volume is
+# ReadWriteOnce, so a new pod on another node then waits for a volume the old pod still holds. To
+# stop the old pod first, at the cost of a short disconnection on each update, set:
+#   strategy:
+#     type: Recreate
+# Applies to the connector only; the git-sync add-on below always uses Recreate.
+strategy: {}
+
 # Node labels the connector pod requires. The published image is linux/amd64 only, so in a
 # cluster that also has nodes of another architecture set:
 #   nodeSelector:
