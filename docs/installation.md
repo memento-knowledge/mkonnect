@@ -16,7 +16,11 @@ The connector is deliberately lightweight. A single instance needs:
   distroless and runs as a non-root user (uid 65532).
 - **CPU architecture `linux/amd64`.** The published image is amd64-only. On an arm64 host (for
   example Apple Silicon) it runs under emulation — Docker Desktop's Rosetta/qemu — which works for
-  evaluation but is not recommended for production; run it on an amd64 host there.
+  evaluation but is not recommended for production; run it on an amd64 host there. In a Kubernetes
+  cluster that also has nodes of another architecture, keep the connector on amd64 nodes with the
+  chart value `nodeSelector` (`kubernetes.io/arch: amd64`); on the Helm command line, add
+  `--set 'nodeSelector.kubernetes\.io/arch=amd64'`. The option is available in chart versions
+  released after `0.3.9`.
 - **Modest CPU and memory.** The Helm chart defaults to a `100m` CPU / `64Mi` memory request and a
   `500m` CPU / `128Mi` memory limit — enough for its handful of concurrent in-flight requests.
   Tune these in [`charts/mkonnect/values.yaml`](../charts/mkonnect/values.yaml).
@@ -625,7 +629,26 @@ connector's volume and is not removed by `helm uninstall`.)
 | First start fails with a registration error | The registration token is expired (24h) or already consumed. Generate a fresh token in the portal and restart. If an earlier attempt failed with `permission denied` while saving the key (below), the token was consumed then — you'll need a fresh one. |
 | `cannot register: key directory … is not writable` | The connector refuses to register when it can't persist the key, so it doesn't waste the one-time token. This means the `/data` volume isn't writable by the container's non-root user (uid 65532). An **empty** named volume with a current image is writable automatically; if you reuse a **non-empty** volume created by an older image (or a bind mount, which Docker never initializes from the image), fix its ownership once: `docker run --rm -v mkonnect-data:/data alpine chown -R 65532:65532 /data`, then restart. |
 | `helm` or `docker pull` fails with `403 … authorization token has expired` (or another authorization error) for `public.ecr.aws` | A stale login to `public.ecr.aws` (for example from an earlier `helm registry login` or `docker login`) is sent with the request and rejected. The chart and images are public and need no login: run `helm registry logout public.ecr.aws` and `docker logout public.ecr.aws`, then try again. |
-| `key file has unsafe permissions` | The persisted key file is group/world-accessible. The connector requires owner-only (`0600`) access; fix the volume's permissions. |
+| `key file has unsafe permissions` | The persisted key file is group/world-accessible. The connector requires owner-only (`0600`) access. On Kubernetes this shows after a pod restart when the volume's permissions are re-applied with the pod's `fsGroup` at each mount. Chart versions released after `0.3.9` set `fsGroupChangePolicy: OnRootMismatch` to avoid this; if it recurs after the fix below, your storage driver ignores that setting. Upgrade the chart, then restore the mode as described in [Restoring the key file mode](#restoring-the-key-file-mode): the upgrade alone does not repair a key that is already loosened. The key itself is unchanged, so no re-registration is needed. |
+
+### Restoring the key file mode
+
+On Kubernetes, first upgrade to a chart version released after `0.3.9`, so that the next mount does
+not loosen the key again. Then run the one-off pod below with the connector stopped (the volume can
+be attached to one node at a time). The connector image has no shell, so the pod uses `alpine`.
+Adjust the Deployment and claim names if your release is not named `mkonnect`:
+
+```bash
+kubectl --namespace "${NAMESPACE:?set NAMESPACE}" scale deployment/mkonnect --replicas=0
+kubectl --namespace "${NAMESPACE:?set NAMESPACE}" run mkonnect-fixperms --rm -i --restart=Never \
+  --image=alpine \
+  --overrides='{"spec":{"securityContext":{"runAsUser":65532,"runAsGroup":65532},"containers":[{"name":"mkonnect-fixperms","image":"alpine","command":["sh","-c","ls -ln /data/key && chmod 600 /data/key && ls -ln /data/key"],"volumeMounts":[{"name":"data","mountPath":"/data"}]}],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"mkonnect-data"}}]}}'
+kubectl --namespace "${NAMESPACE:?set NAMESPACE}" scale deployment/mkonnect --replicas=1
+```
+
+The first `ls` shows the current mode and the second confirms `-rw-------`. This pod sets no
+`fsGroup`, so nothing re-applies group permissions while it runs. If a GitOps tool manages the
+release, pause its automatic sync first, or it may start the connector again too early.
 
 For issues configuring the tools the connector proxies (auth failures, unreachable services), see
 the [Setup guide's troubleshooting](setup.md#troubleshooting).

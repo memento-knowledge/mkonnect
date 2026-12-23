@@ -27,6 +27,15 @@ spec:
         runAsNonRoot: true
         runAsUser: 65532
         fsGroup: 65532
+        # Without this the kubelet re-applies group permissions (adds group read/write) to every
+        # file on the volume at each mount, which would loosen the 0600 signing key and make the
+        # connector refuse it. With it the ownership pass runs only when the volume root's
+        # ownership or permissions do not already match.
+        fsGroupChangePolicy: OnRootMismatch
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- $tokenSecret := include "mkonnect.registrationTokenSecret.name" . }}
       serviceAccountName: {{ include "mkonnect.serviceAccountName" . }}
       containers:
