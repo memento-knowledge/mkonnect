@@ -237,8 +237,8 @@ func (c Credential) UpstreamTimeoutDuration() (time.Duration, bool) {
 	return d, true
 }
 
-// validateForm checks a sign-in-only tool: a username, a password at least as long as a
-// basic-auth password, an https base URL (the password and the session travel over it),
+// validateForm checks a sign-in-only tool: a username, a password of at least
+// MinFormPasswordLength characters, an https base URL (the password and the session travel over it),
 // and a valid recipe.
 func (c Credential) validateForm() error {
 	if c.Username == "" {

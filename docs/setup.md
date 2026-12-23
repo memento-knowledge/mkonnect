@@ -258,7 +258,7 @@ restrictive permissions outside your checkout and remove it after the Secret has
    [Use one namespace for every command](installation.md#use-one-namespace-for-every-command)).
 
    Each entry's fields are the same as the CLI options: `base_url` (required), `auth` (`bearer`,
-   `basic`, `form`, or omit for none), `username` (basic and form auth only), `token` (at least 16 characters for bearer, 10 for basic and form), `form` (the sign-in recipe of a `form` tool; see
+   `basic`, `form`, or omit for none), `username` (basic and form auth only), `token` (at least 16 characters for bearer, 10 for basic, 8 for form), `form` (the sign-in recipe of a `form` tool; see
    [Sign-in-only tools](#sign-in-only-tools)), an
    optional `strip_headers` (a list of extra inbound headers to drop — see below), an optional
    `strip_query_params` (a list of extra inbound query-parameter names to drop — see below), an
@@ -730,6 +730,11 @@ is refused, so the file does not load until it is corrected. The file needs this
   credential file when it loads it and does not start, so every tool stops, not only that one. Its
   CLI cannot read the file either. To downgrade, first remove that tool while the current release
   is still running (`connector config remove <plugin>`).
+- **Do not downgrade below the release that introduced the 8-character form minimum** once a
+  sign-in-only tool's password of 8 or 9 characters is stored: an older connector rejects the whole
+  credential file in the same way. Remove that tool first (`connector config remove <plugin>`). When
+  the credential file comes from a Secret, upgrade the connector before applying a file that holds
+  such a password.
 - **Trailing newline is trimmed**, so `printf %s` and `echo` both work; prefer `printf %s` to avoid
   a stray newline in the first place.
 - A username (basic auth) must not contain a `:`.
