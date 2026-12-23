@@ -730,8 +730,8 @@ is refused, so the file does not load until it is corrected. The file needs this
   credential file when it loads it and does not start, so every tool stops, not only that one. Its
   CLI cannot read the file either. To downgrade, first remove that tool while the current release
   is still running (`connector config remove <plugin>`).
-- **Do not downgrade below the release that introduced the 8-character form minimum** once a
-  sign-in-only tool's password of 8 or 9 characters is stored: an older connector rejects the whole
+- **Do not downgrade below `20261223.0` (chart `0.3.9`), which introduced the 8-character form
+  minimum,** once a sign-in-only tool's password of 8 or 9 characters is stored: an older connector rejects the whole
   credential file in the same way. Remove that tool first (`connector config remove <plugin>`). When
   the credential file comes from a Secret, upgrade the connector before applying a file that holds
   such a password.
