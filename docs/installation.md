@@ -20,7 +20,11 @@ The connector is deliberately lightweight. A single instance needs:
   cluster that also has nodes of another architecture, keep the connector on amd64 nodes with the
   chart value `nodeSelector` (`kubernetes.io/arch: amd64`); on the Helm command line, add
   `--set 'nodeSelector.kubernetes\.io/arch=amd64'`. The option is available in chart versions
-  released after `0.3.9`.
+  released after `0.3.9`. If you set it on a connector that already runs on another node, the new pod
+  can wait forever for the volume, which can be attached to one node at a time. After the upgrade,
+  stop the old pod and start the new one: run
+  `kubectl scale deployment/mkonnect --namespace "$NAMESPACE" --replicas=0`, then the same command
+  with `--replicas=1`. If your storage ties a volume to one zone, that zone needs an amd64 node.
 - **Modest CPU and memory.** The Helm chart defaults to a `100m` CPU / `64Mi` memory request and a
   `500m` CPU / `128Mi` memory limit — enough for its handful of concurrent in-flight requests.
   Tune these in [`charts/mkonnect/values.yaml`](../charts/mkonnect/values.yaml).
@@ -635,20 +639,30 @@ connector's volume and is not removed by `helm uninstall`.)
 
 On Kubernetes, first upgrade to a chart version released after `0.3.9`, so that the next mount does
 not loosen the key again. Then run the one-off pod below with the connector stopped (the volume can
-be attached to one node at a time). The connector image has no shell, so the pod uses `alpine`.
-Adjust the Deployment and claim names if your release is not named `mkonnect`:
+be attached to one node at a time). The connector image has no shell, so the pod uses another image:
+set `SHELL_IMAGE` to any image with a shell that your cluster can pull. If your release is not named
+`mkonnect`, adjust the Deployment name, the claim name and the `instance` label:
 
 ```bash
+SHELL_IMAGE=alpine
 kubectl --namespace "${NAMESPACE:?set NAMESPACE}" scale deployment/mkonnect --replicas=0
+kubectl --namespace "${NAMESPACE:?set NAMESPACE}" wait --for=delete pod --timeout=2m \
+  --selector app.kubernetes.io/name=mkonnect,app.kubernetes.io/instance=mkonnect
 kubectl --namespace "${NAMESPACE:?set NAMESPACE}" run mkonnect-fixperms --rm -i --restart=Never \
-  --image=alpine \
-  --overrides='{"spec":{"securityContext":{"runAsUser":65532,"runAsGroup":65532},"containers":[{"name":"mkonnect-fixperms","image":"alpine","command":["sh","-c","ls -ln /data/key && chmod 600 /data/key && ls -ln /data/key"],"volumeMounts":[{"name":"data","mountPath":"/data"}]}],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"mkonnect-data"}}]}}'
+  --image="$SHELL_IMAGE" --pod-running-timeout=5m \
+  --overrides='{"spec":{"securityContext":{"runAsUser":65532,"runAsGroup":65532},"containers":[{"name":"mkonnect-fixperms","image":"'"$SHELL_IMAGE"'","command":["sh","-c","ls -ln /data/key && chmod 600 /data/key && ls -ln /data/key"],"volumeMounts":[{"name":"data","mountPath":"/data"}]}],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"mkonnect-data"}}]}}'
+```
+
+The first `ls` shows the current mode and the second confirms `-rw-------`. Then start the connector
+again:
+
+```bash
 kubectl --namespace "${NAMESPACE:?set NAMESPACE}" scale deployment/mkonnect --replicas=1
 ```
 
-The first `ls` shows the current mode and the second confirms `-rw-------`. This pod sets no
-`fsGroup`, so nothing re-applies group permissions while it runs. If a GitOps tool manages the
-release, pause its automatic sync first, or it may start the connector again too early.
+The one-off pod sets no `fsGroup`, so nothing re-applies group permissions while it runs. If a GitOps
+tool manages the release, pause its automatic sync first, or it may start the connector again too
+early.
 
 For issues configuring the tools the connector proxies (auth failures, unreachable services), see
 the [Setup guide's troubleshooting](setup.md#troubleshooting).
