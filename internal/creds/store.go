@@ -28,11 +28,22 @@ const MinTokenLength = 16
 // the local credential is refused).
 const MinBasicPasswordLength = 10
 
+// MinFormPasswordLength is the minimum for the password of a sign-in-only tool
+// (--auth form). Such a tool forwards no request, so no upstream response is checked
+// for the password; only the session values it hands back are, and a password of 8
+// characters is long enough not to appear in them by chance. 8 is also the most
+// common floor of an application's own password policy (Amazon Cognito's default),
+// which sets the service account's password, not Memento.
+const MinFormPasswordLength = 8
+
 // MinSecretLength returns the minimum length, in characters, of the local secret for
 // the given authentication mode.
 func MinSecretLength(auth string) int {
-	if auth == "basic" || auth == AuthForm {
+	switch auth {
+	case "basic":
 		return MinBasicPasswordLength
+	case AuthForm:
+		return MinFormPasswordLength
 	}
 	return MinTokenLength
 }
@@ -44,7 +55,7 @@ func secretLengthError(auth string) error {
 	case "basic":
 		return fmt.Errorf("basic-auth password must be at least %d characters", MinBasicPasswordLength)
 	case AuthForm:
-		return fmt.Errorf("form password must be at least %d characters", MinBasicPasswordLength)
+		return fmt.Errorf("form password must be at least %d characters", MinFormPasswordLength)
 	}
 	return fmt.Errorf("token must be at least %d characters", MinTokenLength)
 }

@@ -733,8 +733,9 @@ is refused, so the file does not load until it is corrected. The file needs this
 - **Trailing newline is trimmed**, so `printf %s` and `echo` both work; prefer `printf %s` to avoid
   a stray newline in the first place.
 - A username (basic auth) must not contain a `:`.
-- A sign-in-only tool's password (`--auth form`) must be at least 10 characters, as for basic auth,
-  and its base URL must be `https`.
+- A sign-in-only tool's password (`--auth form`) must be at least 8 characters: the tool forwards
+  no request, so only the session values it hands back are checked for the password. Its base URL
+  must be `https`.
 
 ## Manage configured tools
 
