@@ -21,8 +21,9 @@ The connector is deliberately lightweight. A single instance needs:
   chart value `nodeSelector` (`kubernetes.io/arch: amd64`); on the Helm command line, add
   `--set 'nodeSelector.kubernetes\.io/arch=amd64'`. The option is available in chart versions
   released after `0.3.9`. If you set it on a connector that already runs on another node, the new pod
-  can wait forever for the volume, which can be attached to one node at a time. After the upgrade,
-  stop the old pod and start the new one: run
+  can wait forever for the volume, which can be attached to one node at a time. To avoid that, set
+  `strategy.type` to `Recreate` in the same upgrade (see the volume requirement below). If an upgrade
+  is already waiting, stop the old pod and start the new one: run
   `kubectl scale deployment/mkonnect --namespace "$NAMESPACE" --replicas=0`, then the same command
   with `--replicas=1`. If your storage ties a volume to one zone, that zone needs an amd64 node.
 - **Modest CPU and memory.** The Helm chart defaults to a `100m` CPU / `64Mi` memory request and a
@@ -35,7 +36,10 @@ The connector is deliberately lightweight. A single instance needs:
   If an updated pod can start on another node, set the chart value `strategy.type` to `Recreate`
   (`--set strategy.type=Recreate`), which stops the old pod before the new one starts; otherwise the
   update can wait forever for the volume. The connector is disconnected for that short time. The
-  option is available in chart versions released after `0.3.9`.
+  option is available in chart versions released after `0.3.9`. If Kubernetes rejects the change on an
+  existing Deployment because `rollingUpdate` may not be specified (possible with server-side apply),
+  run this once, then upgrade again:
+  `kubectl patch deployment/mkonnect --namespace "$NAMESPACE" --type=merge -p '{"spec":{"strategy":{"type":"Recreate","rollingUpdate":null}}}'`.
 - **Outbound HTTPS (443) only.** The connector dials *out* to the Memento Bridge Gateway (`wss://`)
   and to Memento's container registry. It never accepts inbound connections, so no inbound firewall
   rules or port-forwarding are required. It also needs outbound access to whichever internal tools

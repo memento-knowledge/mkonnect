@@ -93,4 +93,11 @@ got=$(deployment_section strategy --set strategy.type=RollingUpdate \
 [ "$got" = "$want" ] || fail "unexpected RollingUpdate strategy:
 $got"
 
+# 6. A bare string is refused with a message that names the value, instead of failing at the API
+#    server.
+if err=$(helm template t "$chart" "${common[@]}" --set strategy=Recreate 2>&1 >/dev/null); then
+  fail "a strategy that is not a map was accepted"
+fi
+grep -q 'strategy must be a map' <<<"$err" || fail "unexpected error for strategy=Recreate: $err"
+
 printf 'chart pod settings tests passed\n'

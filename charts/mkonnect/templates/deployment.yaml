@@ -16,6 +16,9 @@ metadata:
 spec:
   replicas: {{ .Values.replicaCount }}
   {{- with .Values.strategy }}
+  {{- if not (kindIs "map" .) }}
+  {{- fail "strategy must be a map, for example strategy.type=Recreate" }}
+  {{- end }}
   strategy:
     {{- toYaml . | nindent 4 }}
   {{- end }}
