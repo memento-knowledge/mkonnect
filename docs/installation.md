@@ -31,7 +31,11 @@ The connector is deliberately lightweight. A single instance needs:
 - **A small persistent volume** for the connector's private key and local credential store (a
   Docker volume, or a `PersistentVolumeClaim`; the chart default is `1Gi`, though it uses far
   less). The key is issued once at registration and reused on every reconnect; losing it means
-  re-registering.
+  re-registering. The chart's volume is `ReadWriteOnce`, so it can be attached to one node at a time.
+  If an updated pod can start on another node, set the chart value `strategy.type` to `Recreate`
+  (`--set strategy.type=Recreate`), which stops the old pod before the new one starts; otherwise the
+  update can wait forever for the volume. The connector is disconnected for that short time. The
+  option is available in chart versions released after `0.3.9`.
 - **Outbound HTTPS (443) only.** The connector dials *out* to the Memento Bridge Gateway (`wss://`)
   and to Memento's container registry. It never accepts inbound connections, so no inbound firewall
   rules or port-forwarding are required. It also needs outbound access to whichever internal tools
@@ -266,7 +270,7 @@ The chart writes `registrationToken`, `gatewayUrl`, and `connectorId` into a Kub
 (the token only when it does not come from
 [an existing Secret](#taking-the-token-from-an-existing-secret-gitops)), and provisions a `PersistentVolumeClaim` so the private key survives pod restarts. See
 [`charts/mkonnect/values.yaml`](../charts/mkonnect/values.yaml) for all options (resources,
-storage class, plugins, service account).
+storage class, update strategy, node selector, plugins, service account).
 
 Keep the owner-only token file until [the portal confirms the connector is connected](#verify-the-connection).
 If installation fails, it remains outside your checkout so you can retry without re-entering it;

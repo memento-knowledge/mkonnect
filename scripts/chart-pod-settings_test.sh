@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 
-# Verifies two pod-level settings of the connector Deployment:
+# Verifies three settings of the connector Deployment:
 #
 # - fsGroupChangePolicy is OnRootMismatch, so that Kubernetes does not add group access to the
 #   0600 signing key each time the data volume is mounted (the connector refuses such a key);
 # - nodeSelector is rendered from the values, and is absent when it is empty or missing (a
-#   release upgraded with Helm 3's `--reuse-values` has no such key).
+#   release upgraded with Helm 3's `--reuse-values` has no such key);
+# - strategy is rendered from the values, and is absent in the same two cases, so that existing
+#   releases keep the Kubernetes default.
 #
 # git-sync is not enabled here, so the output holds one Deployment: the connector's. It uses only
 # `helm template`, which needs no cluster.
@@ -24,16 +26,21 @@ fail() {
   exit 1
 }
 
-# pod_section <key> <helm args...> prints the lines nested under `key:` at the pod spec level.
-pod_section() {
-  local key=$1
-  shift
+# section <indent> <key> <helm args...> prints the lines nested under `key:` at that indentation of
+# the connector Deployment.
+section() {
+  local indent=$1 key=$2
+  shift 2
   helm template t "$chart" "${common[@]}" "$@" --show-only templates/deployment.yaml |
-    awk -v start="      $key:" '
+    awk -v start="$indent$key:" -v nested="$indent  " '
       $0 == start { inside = 1; next }
-      inside && !/^        / { exit }
+      inside && index($0, nested) != 1 { exit }
       inside { print }'
 }
+
+# pod_section and deployment_section read a key of the pod spec and of the Deployment spec.
+pod_section() { section '      ' "$@"; }
+deployment_section() { section '  ' "$@"; }
 
 # 1. The pod security context keeps its settings and applies fsGroup only when the volume root's
 #    ownership or permissions do not match.
@@ -62,6 +69,28 @@ got=$(pod_section nodeSelector \
   --set 'nodeSelector.kubernetes\.io/arch=amd64' \
   --set-string 'nodeSelector.example\.com/pool=true')
 [ "$got" = "$want" ] || fail "unexpected nodeSelector:
+$got"
+
+# 4. No update strategy by default, nor when the key is missing from the values.
+for args in '' '--set strategy=null'; do
+  # shellcheck disable=SC2086 # split into separate arguments on purpose
+  out=$(helm template t "$chart" "${common[@]}" $args)
+  if grep -qE '^ *(strategy|rollingUpdate):' <<<"$out"; then
+    fail "strategy rendered with no strategy set (${args:-defaults})"
+  fi
+done
+
+# 5. The strategy is rendered at the Deployment level, as given.
+got=$(deployment_section strategy --set strategy.type=Recreate)
+[ "$got" = '    type: Recreate' ] || fail "unexpected Recreate strategy:
+$got"
+want='    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+    type: RollingUpdate'
+got=$(deployment_section strategy --set strategy.type=RollingUpdate \
+  --set strategy.rollingUpdate.maxSurge=0 --set strategy.rollingUpdate.maxUnavailable=1)
+[ "$got" = "$want" ] || fail "unexpected RollingUpdate strategy:
 $got"
 
 printf 'chart pod settings tests passed\n'
