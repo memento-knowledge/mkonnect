@@ -88,6 +88,13 @@ resources:
     cpu: 500m
     memory: 128Mi
 
+# Node labels the connector pod requires. The published image is linux/amd64 only, so in a
+# cluster that also has nodes of another architecture set:
+#   nodeSelector:
+#     kubernetes.io/arch: amd64
+# Applies to the connector only, not to the git-sync add-on below.
+nodeSelector: {}
+
 serviceAccount:
   create: true
   name: ""

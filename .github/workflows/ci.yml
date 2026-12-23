@@ -120,6 +120,9 @@ jobs:
       - name: Run chart registration-token render tests
         run: bash scripts/chart-registration-token_test.sh
 
+      - name: Run chart pod settings render tests
+        run: bash scripts/chart-pod-settings_test.sh
+
       - name: Run chart git-sync render tests
         run: bash scripts/chart-gitsync_test.sh
 
