@@ -69,7 +69,7 @@ func TestFormCredentialRejectsInvalidSettingsWithoutLeakingThePassword(t *testin
 		mutate func(c *creds.Credential)
 	}{
 		{"no username", func(c *creds.Credential) { c.Username = "" }},
-		{"short password", func(c *creds.Credential) { c.Token = "short-pw1" }},
+		{"short password", func(c *creds.Credential) { c.Token = "short-7" }},
 		{"http base URL", func(c *creds.Credential) { c.BaseURL = "http://app.example.test" }},
 		{"no recipe", func(c *creds.Credential) { c.Form = nil }},
 		{"no login post path", func(c *creds.Credential) { c.Form.LoginPostPath = "" }},

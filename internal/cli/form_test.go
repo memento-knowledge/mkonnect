@@ -175,3 +175,41 @@ func removeArgPair(args []string, name string) []string {
 	}
 	return out
 }
+
+// A sign-in-only tool's password follows the application's own policy, often 8 or 9
+// characters; it is refused below creds.MinFormPasswordLength and accepted from there.
+func TestConfigSetFormPasswordMinimumLength(t *testing.T) {
+	tests := []struct {
+		name     string
+		password string
+		wantErr  string
+	}{
+		{name: "seven characters refused", password: "seven-7", wantErr: "form password must be at least 8"},
+		{name: "eight characters accepted", password: "eight-88"},
+		{name: "nine characters accepted", password: "nine-9999"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			credsPath := filepath.Join(t.TempDir(), "credentials.json")
+			t.Setenv("CREDS_FILE", credsPath)
+
+			var out bytes.Buffer
+			err := cli.Run(tokenFormArgs(), strings.NewReader(tt.password), &out)
+			if tt.wantErr == "" {
+				if err != nil {
+					t.Fatalf("config set form with a %d-character password: %v", len(tt.password), err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("expected %q error, got %v", tt.wantErr, err)
+			}
+			if strings.Contains(err.Error(), tt.password) || strings.Contains(out.String(), tt.password) {
+				t.Fatal("a refused password must not be repeated in an error or output")
+			}
+			if _, statErr := os.Stat(credsPath); !os.IsNotExist(statErr) {
+				t.Fatalf("credential file was created after a refused password: %v", statErr)
+			}
+		})
+	}
+}
