@@ -12,6 +12,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
@@ -53,6 +54,22 @@ type Config struct {
 // safe for concurrent use by multiple goroutines.
 type Sender interface {
 	Send(ctx context.Context, v any) error
+}
+
+// BinarySender writes a binary WebSocket message under the same mutex as Send. The Sender a
+// Handler receives implements it; a Handler that sends binary messages asserts it.
+type BinarySender interface {
+	SendBinary(ctx context.Context, b []byte) error
+}
+
+// BinaryHandler is implemented by a Handler that accepts binary messages. Without it, the
+// read loop discards every binary message.
+type BinaryHandler interface {
+	// HandleBinary receives one inbound binary message as a reader, so the Handler can read
+	// and check a header before it reads (or allocates for) the rest. It runs synchronously
+	// on the read loop, like HandleMessage; anything it leaves unread is discarded after it
+	// returns.
+	HandleBinary(ctx context.Context, s Sender, r io.Reader)
 }
 
 // HandshakeInfo carries flags from a successful handshake for the Handler to act on.
@@ -165,12 +182,23 @@ type connSender struct {
 
 func (s connSender) Send(ctx context.Context, v any) error { return s.c.writeMsg(ctx, s.conn, v) }
 
+func (s connSender) SendBinary(ctx context.Context, b []byte) error {
+	return s.c.writeBinary(ctx, s.conn, b)
+}
+
 // writeMsg serialises v as JSON and writes it to conn under a mutex, preventing concurrent
 // writes that coder/websocket does not allow.
 func (c *Client) writeMsg(ctx context.Context, conn *websocket.Conn, v any) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	return wsjson.Write(ctx, conn, v)
+}
+
+// writeBinary writes b as one binary message under the write mutex.
+func (c *Client) writeBinary(ctx context.Context, conn *websocket.Conn, b []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	return conn.Write(ctx, websocket.MessageBinary, b)
 }
 
 // Run connects to the gateway and maintains the connection with exponential backoff.
@@ -429,14 +457,36 @@ func (c *Client) readHandshakeResult(ctx context.Context, conn *websocket.Conn, 
 	}
 }
 
-// runLoop reads inbound gateway messages. It consumes the control messages (going_away)
-// and delegates every other message to the Handler.
+// runLoop reads inbound gateway messages. It consumes the control messages (going_away),
+// hands binary messages to a BinaryHandler, and delegates every other message to the
+// Handler.
 func (c *Client) runLoop(ctx context.Context, conn *websocket.Conn, sender Sender) error {
 	for {
-		var raw json.RawMessage
-		if err := wsjson.Read(ctx, conn, &raw); err != nil {
+		typ, r, err := conn.Reader(ctx)
+		if err != nil {
 			if ctx.Err() != nil {
 				return nil // clean shutdown; backoff resets in Run
+			}
+			return fmt.Errorf("read: %w", err)
+		}
+		if typ == websocket.MessageBinary {
+			if bh, ok := c.handler.(BinaryHandler); ok {
+				bh.HandleBinary(ctx, sender, r)
+			}
+			// Drain what the handler left unread (or the whole message, without a
+			// BinaryHandler) without buffering it; the read limit bounds the total.
+			if _, err := io.Copy(io.Discard, r); err != nil {
+				if ctx.Err() != nil {
+					return nil
+				}
+				return fmt.Errorf("read: %w", err)
+			}
+			continue
+		}
+		raw, err := io.ReadAll(r)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
 			}
 			return fmt.Errorf("read: %w", err)
 		}
@@ -452,6 +502,6 @@ func (c *Client) runLoop(ctx context.Context, conn *websocket.Conn, sender Sende
 			c.handler.OnDraining(ctx)
 			return nil
 		}
-		c.handler.HandleMessage(ctx, sender, typed.Type, raw)
+		c.handler.HandleMessage(ctx, sender, typed.Type, json.RawMessage(raw))
 	}
 }

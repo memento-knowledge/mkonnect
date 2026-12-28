@@ -123,6 +123,25 @@ type FormRecipe struct {
 	// SingleSession, on by default, allows one live session per tool, for applications
 	// that allow one session per user.
 	SingleSession *bool `json:"single_session,omitempty"`
+	// BrowserHosts opts the tool in to browser reach: the hosts (lower-case DNS names, no
+	// port) that the platform's browser may open a stream to, on port 443, while the tool
+	// has a live session. A tool without it is not stream-reachable at all, its base host
+	// and login host included.
+	BrowserHosts []string `json:"browser_hosts,omitempty"`
+}
+
+// MaxBrowserHosts bounds the browser hosts of one tool.
+const MaxBrowserHosts = 32
+
+// HasBrowserHost reports whether host is one of the tool's browser hosts. host must
+// already be lower case, as a TLS server name is.
+func (r FormRecipe) HasBrowserHost(host string) bool {
+	for _, h := range r.BrowserHosts {
+		if h == host {
+			return true
+		}
+	}
+	return false
 }
 
 // CognitoLogin names the Amazon Cognito user pool and public app client of an application
@@ -270,6 +289,9 @@ func (r FormRecipe) Validate() error {
 	}
 	if r.LoginHost != "" && !validLoginHost(r.LoginHost) {
 		return errors.New("login_host must be a host name, optionally with :port, and no scheme, path or userinfo")
+	}
+	if err := validateBrowserHosts(r.BrowserHosts); err != nil {
+		return err
 	}
 	return r.validateLifetimes()
 }
@@ -511,6 +533,56 @@ func validHostName(h string) bool {
 	}
 	for _, r := range h {
 		if !(r == '.' || r == '-' || (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')) {
+			return false
+		}
+	}
+	return true
+}
+
+// validateBrowserHosts checks the browser hosts: each a lower-case DNS name of at least two
+// labels, no IP literal, port or wildcard, none listed twice, at most MaxBrowserHosts.
+func validateBrowserHosts(hosts []string) error {
+	if len(hosts) > MaxBrowserHosts {
+		return fmt.Errorf("browser_hosts lists more than %d hosts", MaxBrowserHosts)
+	}
+	seen := map[string]bool{}
+	for _, h := range hosts {
+		if !validBrowserHost(h) {
+			return fmt.Errorf("browser_hosts: %q must be a lower-case DNS name with a dot, and no port, IP address or wildcard", h)
+		}
+		if seen[h] {
+			return fmt.Errorf("browser_hosts lists %q twice", h)
+		}
+		seen[h] = true
+	}
+	return nil
+}
+
+// validBrowserHost accepts a lower-case DNS name of two or more labels, each 1-63
+// letters, digits or inner hyphens, not all-numeric in the last label (so no IPv4
+// literal), at most 253 characters.
+func validBrowserHost(h string) bool {
+	if len(h) > 253 || h != strings.ToLower(h) {
+		return false
+	}
+	labels := strings.Split(h, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for _, l := range labels {
+		if !validDNSLabel(l) {
+			return false
+		}
+	}
+	return strings.ContainsFunc(labels[len(labels)-1], func(r rune) bool { return r < '0' || r > '9' })
+}
+
+func validDNSLabel(l string) bool {
+	if l == "" || len(l) > 63 || l[0] == '-' || l[len(l)-1] == '-' {
+		return false
+	}
+	for _, r := range l {
+		if !(r == '-' || (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z')) {
 			return false
 		}
 	}

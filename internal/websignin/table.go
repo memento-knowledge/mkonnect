@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"reflect"
+	"slices"
 	"sync"
 	"time"
 
@@ -91,6 +92,9 @@ type Table struct {
 	// which follows setting closing under mu, never races an Add.
 	work    sync.WaitGroup
 	closing bool
+	// idleHook, when set, is called (without mu held) after a tool's last live session
+	// stops being live, so what depends on a live session can end.
+	idleHook func(tool string)
 }
 
 // persistedEntry is one line of the session file: never a session value.
@@ -368,8 +372,10 @@ func (t *Table) expire(tool, owner, sessionID string) {
 	holdsSession := e.sess != nil
 	e.state = stateSigningOut
 	t.work.Add(1)
+	idle := !t.liveLocked(tool)
 	t.mu.Unlock()
 	defer t.work.Done()
+	t.fireIdle(tool, idle)
 	signedOut := false
 	if holdsSession {
 		signedOut = t.remoteSignOut(e.cred, e.sess) == nil
@@ -396,7 +402,9 @@ func (t *Table) SignOut(tool, sessionID, owner string) *Error {
 	}
 	e.state = stateSigningOut
 	e.timer.Stop()
+	idle := !t.liveLocked(tool)
 	t.mu.Unlock()
+	t.fireIdle(tool, idle)
 
 	if err := t.remoteSignOut(e.cred, e.sess); err != nil {
 		// Keep the entry: its expiry timer tries once more, then drops it. If the tool's
@@ -485,7 +493,16 @@ func (t *Table) Reload() {
 		stale = append(stale, e)
 		t.work.Add(1)
 	}
+	var idleTools []string
+	for _, e := range stale {
+		if !t.liveLocked(e.tool) && !slices.Contains(idleTools, e.tool) {
+			idleTools = append(idleTools, e.tool)
+		}
+	}
 	t.mu.Unlock()
+	for _, tool := range idleTools {
+		t.fireIdle(tool, true)
+	}
 	for _, e := range stale {
 		go func(e *entry) {
 			defer t.work.Done()
@@ -548,6 +565,45 @@ func (t *Table) Shutdown(timeout time.Duration) {
 	case <-done:
 	case <-time.After(timeout):
 		slog.Warn("web sign-out at shutdown did not finish in time")
+	}
+}
+
+// SetIdleHook sets the function called after a tool's last live session stops being live
+// (signed out, expired, or ended by a reload). It must not block or call back into the
+// table. Set it before the table serves sign-ins.
+func (t *Table) SetIdleHook(fn func(tool string)) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.idleHook = fn
+}
+
+// HasLiveSession reports whether tool has a live session of a platform owner. The short
+// session a test_connection makes does not count.
+func (t *Table) HasLiveSession(tool string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.liveLocked(tool)
+}
+
+func (t *Table) liveLocked(tool string) bool {
+	for _, e := range t.entries {
+		if e.tool == tool && e.state == stateLive && e.owner != TestOwner {
+			return true
+		}
+	}
+	return false
+}
+
+// fireIdle calls the idle hook for tool when idle is set. The caller does not hold mu.
+func (t *Table) fireIdle(tool string, idle bool) {
+	if !idle {
+		return
+	}
+	t.mu.Lock()
+	hook := t.idleHook
+	t.mu.Unlock()
+	if hook != nil {
+		hook(tool)
 	}
 }
 

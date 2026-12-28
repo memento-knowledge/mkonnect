@@ -153,6 +153,17 @@ type TestResultMsg struct {
 	ProviderKey string `json:"provider_key"`
 	Status      string `json:"status"` // "connected" | "auth_failure" | "unreachable" | "timeout"
 	Diagnostic  string `json:"diagnostic,omitempty"`
+	// BrowserHosts reports, for a tool with browser hosts, whether this connector reaches
+	// each of them on port 443.
+	BrowserHosts []BrowserHostReach `json:"browser_hosts,omitempty"`
+}
+
+// BrowserHostReach is the result of dialing one browser host on port 443. Status is
+// "reachable", "unreachable" or "timeout"; Diagnostic is an address-free error class.
+type BrowserHostReach struct {
+	Host       string `json:"host"`
+	Status     string `json:"status"`
+	Diagnostic string `json:"diagnostic,omitempty"`
 }
 
 // WebSignInMsg asks the connector to sign in to a sign-in-only tool and return the

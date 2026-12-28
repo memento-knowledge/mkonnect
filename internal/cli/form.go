@@ -32,6 +32,7 @@ type formRecipeFlags struct {
 	singleSession     *bool
 	cognitoPoolID     *string
 	cognitoClientID   *string
+	browserHosts      *string
 	tokenStorageExtra storedValueFlags
 }
 
@@ -65,7 +66,7 @@ var formFlagNames = []string{
 	"password-field", "session-kind", "session-cookies", "token-json-field", "token-storage",
 	"token-storage-value", "token-header", "login-host", "signed-in-check-path",
 	"sign-out-path", "max-session", "max-token-life", "single-session",
-	"cognito-user-pool-id", "cognito-client-id", "token-storage-extra",
+	"cognito-user-pool-id", "cognito-client-id", "token-storage-extra", "browser-hosts",
 }
 
 func defineFormRecipeFlags(fs *flag.FlagSet) *formRecipeFlags {
@@ -90,6 +91,7 @@ func defineFormRecipeFlags(fs *flag.FlagSet) *formRecipeFlags {
 		singleSession:     fs.Bool("single-session", true, "form: allow one live session at a time (default true; set false only if the application allows parallel sessions)"),
 		cognitoPoolID:     fs.String("cognito-user-pool-id", "", "form, Amazon Cognito: user pool id, <region>_<id>; signs in with SRP in place of a login form"),
 		cognitoClientID:   fs.String("cognito-client-id", "", "form, Amazon Cognito: public app client id that allows USER_SRP_AUTH"),
+		browserHosts:      fs.String("browser-hosts", "", "form: comma-separated hosts the platform's browser may reach through this connector on port 443 while signed in (opt-in; see docs/setup.md)"),
 	}
 	fs.Var(&f.tokenStorageExtra, "token-storage-extra", "form, token kind: one more stored value, local:<key>=<value> or session:<key>=<value>, with ${token}, ${signed_in_at_ms} or ${expires_in} (repeatable)")
 	return f
@@ -129,6 +131,7 @@ func (f *formRecipeFlags) build(fs *flag.FlagSet, auth string) (*creds.FormRecip
 		MaxTokenLife:      strings.TrimSpace(*f.maxTokenLife),
 		SingleSession:     &single,
 		TokenStorageExtra: extra,
+		BrowserHosts:      splitCommaList(strings.ToLower(*f.browserHosts)),
 	}
 	pool, client := strings.TrimSpace(*f.cognitoPoolID), strings.TrimSpace(*f.cognitoClientID)
 	if pool != "" || client != "" {
@@ -190,6 +193,7 @@ func printFormRecipe(w io.Writer, prefix string, r *creds.FormRecipe) {
 		line("max-token-life", r.MaxTokenLifeDuration().String())
 	}
 	line("single-session", fmt.Sprint(r.IsSingleSession()))
+	line("browser-hosts", strings.Join(r.BrowserHosts, ", "))
 }
 
 // droppedRecipeSettings names the optional recipe settings that old had and new lacks.
@@ -209,6 +213,7 @@ func droppedRecipeSettings(old, new *creds.FormRecipe) []string {
 	check("sign-out-path", old.SignOutPath, new.SignOutPath)
 	check("max-session", old.MaxSession, new.MaxSession)
 	check("max-token-life", old.MaxTokenLife, new.MaxTokenLife)
+	check("browser-hosts", strings.Join(old.BrowserHosts, ","), strings.Join(new.BrowserHosts, ","))
 	dropped = append(dropped, droppedStoredValues(old.TokenStorageExtra, new.TokenStorageExtra)...)
 	if old.Cognito != nil && new.Cognito == nil {
 		dropped = append(dropped, "cognito-user-pool-id")

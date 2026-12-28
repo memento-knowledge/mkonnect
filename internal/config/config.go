@@ -7,11 +7,14 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
 const (
 	DefaultProtocolVersion = "v1"
+	// DefaultMaxStreams is the default, and the minimum, of MaxStreams.
+	DefaultMaxStreams = 32
 )
 
 // Config holds all runtime configuration for the mkonnect connector.
@@ -46,6 +49,24 @@ type Config struct {
 	// a replacement, and there is no option to disable verification. Empty means the
 	// system trust store only.
 	CABundle string
+
+	// MaxStreams bounds the browser-reach streams open at a time on this connector.
+	// MAX_STREAMS; default and minimum DefaultMaxStreams.
+	MaxStreams int
+}
+
+// maxStreams parses MAX_STREAMS: empty selects the default; a value below it is refused,
+// so one platform session (which takes at most half of the default) never fills the
+// connector.
+func maxStreams(raw string) (int, error) {
+	if raw == "" {
+		return DefaultMaxStreams, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < DefaultMaxStreams {
+		return 0, fmt.Errorf("MAX_STREAMS must be a whole number of at least %d", DefaultMaxStreams)
+	}
+	return n, nil
 }
 
 // ParseGatewayURL validates a GATEWAY_URL value by the rules the connector applies at startup: an
@@ -117,6 +138,11 @@ func Load() (*Config, error) {
 	// to match. The file itself is read (and failures surfaced) at request time.
 	if cfg.CABundle != "" && !filepath.IsAbs(cfg.CABundle) {
 		return nil, fmt.Errorf("CA_BUNDLE must be an absolute path")
+	}
+
+	cfg.MaxStreams, err = maxStreams(os.Getenv("MAX_STREAMS"))
+	if err != nil {
+		return nil, err
 	}
 
 	cfg.RegistrationToken, err = registrationToken()
