@@ -17,7 +17,6 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
@@ -156,13 +155,13 @@ type Client struct {
 	cfg      Config
 	keyStore *auth.KeyStore
 	handler  Handler
-	writeMu  sync.Mutex
+	writeMu  *writeLock
 }
 
 // NewClient creates a gateway client that enrols with the given key store and dispatches
 // to handler.
 func NewClient(cfg Config, keyStore *auth.KeyStore, handler Handler) *Client {
-	return &Client{cfg: cfg, keyStore: keyStore, handler: handler}
+	return &Client{cfg: cfg, keyStore: keyStore, handler: handler, writeMu: newWriteLock()}
 }
 
 // readLimit returns the configured inbound-message size cap, or defaultReadLimit when
@@ -186,18 +185,19 @@ func (s connSender) SendBinary(ctx context.Context, b []byte) error {
 	return s.c.writeBinary(ctx, s.conn, b)
 }
 
-// writeMsg serialises v as JSON and writes it to conn under a mutex, preventing concurrent
-// writes that coder/websocket does not allow.
+// writeMsg serialises v as JSON and writes it to conn under the write lock, ahead of any
+// waiting binary frame, preventing concurrent writes that coder/websocket does not allow.
 func (c *Client) writeMsg(ctx context.Context, conn *websocket.Conn, v any) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
+	c.writeMu.lockHigh()
+	defer c.writeMu.unlock()
 	return wsjson.Write(ctx, conn, v)
 }
 
-// writeBinary writes b as one binary message under the write mutex.
+// writeBinary writes b as one binary message under the write lock, after any waiting JSON
+// message.
 func (c *Client) writeBinary(ctx context.Context, conn *websocket.Conn, b []byte) error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
+	c.writeMu.lockLow()
+	defer c.writeMu.unlock()
 	return conn.Write(ctx, websocket.MessageBinary, b)
 }
 

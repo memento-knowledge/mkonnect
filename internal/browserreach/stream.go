@@ -36,6 +36,7 @@ type stream struct {
 	state      streamState
 	closed     bool
 	reason     string // why it closed
+	notify     bool   // whether the gateway is to be told it closed
 	conn       net.Conn
 	sendWindow int64 // bytes this side may still send to the gateway
 	recvWindow int64 // bytes the gateway may still send to this side
@@ -80,16 +81,30 @@ func (st *stream) dial() {
 		st.refuseAfterDial("")
 		return
 	}
+	// The stream stays in stateDialing until stream_opened is written, so a close that
+	// lands meanwhile is answered after it, never before it.
 	st.conn = conn
-	st.state = stateHello
 	st.recvWindow = proto.StreamInitialWindowBytes
+	st.mu.Unlock()
+
+	st.x.send(proto.StreamOpenedMsg{Type: proto.TypeStreamOpened, StreamID: st.id, StreamWindow: proto.StreamInitialWindowBytes})
+
+	st.mu.Lock()
+	if st.closed {
+		reason, notify := st.reason, st.notify
+		st.mu.Unlock()
+		<-st.x.m.slots
+		if notify {
+			st.x.send(proto.StreamCloseMsg{Type: proto.TypeStreamClose, StreamID: st.id, Reason: reason})
+		}
+		return
+	}
+	st.state = stateHello
 	st.timers = append(st.timers,
 		time.AfterFunc(cfg.HelloTimeout, st.helloTimedOut),
 		time.AfterFunc(cfg.MaxDuration, func() { st.close(proto.StreamReasonMaxDuration, true) }))
 	st.idle = time.AfterFunc(cfg.IdleTimeout, func() { st.close(proto.StreamReasonIdleTimeout, true) })
 	st.mu.Unlock()
-
-	st.x.send(proto.StreamOpenedMsg{Type: proto.TypeStreamOpened, StreamID: st.id, StreamWindow: proto.StreamInitialWindowBytes})
 	slog.Info("browser stream opened", "stream_id", st.id, "tool", st.tool, "host", st.host)
 	go st.writeLoop()
 }
@@ -171,17 +186,33 @@ func (st *stream) writeLoop() {
 		if !ok {
 			return
 		}
-		if !st.writeChunk(chunk) {
+		forwarded, ok := st.writeChunk(chunk)
+		if !ok {
 			return
 		}
-		if err := st.x.sendBinary(proto.WindowFrame(st.id, uint32(len(chunk)))); err != nil {
-			st.close(proto.StreamReasonConnectionEnded, false)
-			return
+		if forwarded == 0 {
+			continue // held in the first record, not yet forwarded: not granted back yet
 		}
+		// The window is raised before the frame is sent, so data the gateway sends on
+		// the grant always finds it.
 		st.mu.Lock()
-		st.recvWindow += int64(len(chunk))
+		st.recvWindow += int64(forwarded)
 		st.mu.Unlock()
+		if err := st.x.sendBinary(proto.WindowFrame(st.id, uint32(forwarded))); err != nil {
+			st.sendFailed()
+			return
+		}
 	}
+}
+
+// sendFailed closes the stream after a frame could not be written. When the connection
+// is still up (the write only timed out), the gateway is told.
+func (st *stream) sendFailed() {
+	if st.x.ctx.Err() != nil {
+		st.close(proto.StreamReasonConnectionEnded, false)
+		return
+	}
+	st.close(proto.StreamReasonSendFailed, true)
 }
 
 func (st *stream) nextInbound() ([]byte, bool) {
@@ -199,8 +230,9 @@ func (st *stream) nextInbound() ([]byte, bool) {
 }
 
 // writeChunk writes chunk to the host, or holds it while the first record is incomplete.
-// It returns false once the stream is closed.
-func (st *stream) writeChunk(chunk []byte) bool {
+// It returns how many bytes reached the host (held bytes count when the record is
+// forwarded), and false once the stream is closed.
+func (st *stream) writeChunk(chunk []byte) (int, bool) {
 	st.mu.Lock()
 	inHello := st.state == stateHello
 	st.mu.Unlock()
@@ -209,22 +241,19 @@ func (st *stream) writeChunk(chunk []byte) bool {
 		var done bool
 		out, done = st.checkHello(chunk)
 		if !done {
-			return !st.isClosed()
+			return 0, !st.isClosed()
 		}
-	}
-	if len(out) == 0 {
-		return true
 	}
 	st.touch()
 	_ = st.conn.SetWriteDeadline(time.Now().Add(st.x.m.cfg.WriteTimeout))
 	if _, err := st.conn.Write(out); err != nil {
 		st.close(proto.StreamReasonUpstreamClosed, true)
-		return false
+		return 0, false
 	}
 	st.mu.Lock()
 	st.toHost += int64(len(out))
 	st.mu.Unlock()
-	return true
+	return len(out), true
 }
 
 func (st *stream) isClosed() bool {
@@ -282,7 +311,7 @@ func (st *stream) readLoop() {
 			st.fromHost += int64(read)
 			st.mu.Unlock()
 			if serr := st.x.sendBinary(proto.DataFrame(st.id, buf[:read])); serr != nil {
-				st.close(proto.StreamReasonConnectionEnded, false)
+				st.sendFailed()
 				return
 			}
 		}
@@ -326,6 +355,7 @@ func (st *stream) close(reason string, notify bool) {
 	}
 	st.closed = true
 	st.reason = reason
+	st.notify = notify
 	opened := st.state != stateDialing
 	conn := st.conn
 	for _, t := range st.timers {
@@ -344,7 +374,8 @@ func (st *stream) close(reason string, notify bool) {
 	}
 	st.x.remove(st.id)
 	if !opened {
-		// Still dialing: dial's goroutine frees the slot and answers the gateway.
+		// Still dialing, or stream_opened not yet written: dial's goroutine frees the slot
+		// and answers the gateway.
 		return
 	}
 	<-st.x.m.slots

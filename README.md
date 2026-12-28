@@ -146,7 +146,10 @@ Each side may send only as many data bytes as the other has granted (the first w
 | `idle_timeout`, `max_duration` | The stream was idle for 60 s (or sent no ClientHello within 10 s), or ran for 900 s. |
 | `session_ended` | The tool's last live session ended. |
 | `upstream_closed` | The host closed the connection, or a write to it failed. |
+| `send_failed` | A frame to the gateway could not be written in time while the connection stayed up. |
 | `peer_closed`, `connection_ended` | Only in the connector's log: the gateway closed the stream, or the connection to the gateway ended. |
+
+JSON messages (sign-in replies, `connection_status`, the heartbeat's `health`) are written ahead of waiting stream frames, so stream data does not delay them by more than the frame being written.
 
 The connector logs each stream (tool, host, opening and closing time, bytes each way, reason), never its bytes.
 

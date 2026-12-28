@@ -62,6 +62,7 @@ const (
 	StreamReasonMaxDuration     = "max_duration"
 	StreamReasonSessionEnded    = "session_ended"
 	StreamReasonUpstreamClosed  = "upstream_closed"
+	StreamReasonSendFailed      = "send_failed"
 	StreamReasonPeerClosed      = "peer_closed"
 	StreamReasonConnectionEnded = "connection_ended"
 )
