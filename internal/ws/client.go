@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/memento-knowledge/mkonnect/internal/auth"
+	"github.com/memento-knowledge/mkonnect/internal/browserreach"
 	"github.com/memento-knowledge/mkonnect/internal/config"
 	"github.com/memento-knowledge/mkonnect/internal/creds"
 	"github.com/memento-knowledge/mkonnect/internal/gateway"
@@ -59,6 +60,7 @@ type Client struct {
 	statusCh              chan struct{}
 	webSignIn             *websignin.Table
 	webSignInSem          chan struct{}
+	browserReach          *browserreach.Manager
 }
 
 // NewClient creates a new API connector that enrols with the given key store.
@@ -134,6 +136,8 @@ func (c *Client) OnConnected(ctx context.Context, s gateway.Sender) {
 	wctx, cancel := context.WithTimeout(ctx, connectionStatusTimeout)
 	c.emitConnectionStatus(wctx, s)
 	cancel()
+
+	c.attachBrowserReach(ctx, s)
 
 	// Drain immediate status-push signals (SignalStatusPush) until the connection ends.
 	go func() {
@@ -233,6 +237,12 @@ func (c *Client) HandleMessage(ctx context.Context, s gateway.Sender, typ string
 	case "web_sign_out":
 		c.dispatchWebSignOut(ctx, s, raw)
 
+	case proto.TypeStreamOpen:
+		c.dispatchStreamOpen(ctx, s, raw)
+
+	case proto.TypeStreamClose:
+		c.dispatchStreamClose(raw)
+
 	default:
 		slog.Debug("ignoring message", "type", typ)
 	}
@@ -261,8 +271,20 @@ func (c *Client) probePlugin(ctx context.Context, providerKey string) proto.Test
 	}
 	if haveCredential && credential.IsSignInOnly() {
 		// A sign-in-only tool is tested by signing in and out, not by an anonymous probe
-		// of its page, which would say nothing about the credential.
-		return c.probeSignInTool(ctx, providerKey)
+		// of its page, which would say nothing about the credential. Its browser hosts, if
+		// any, are dialed at the same time.
+		var reach []proto.BrowserHostReach
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			reach = probeBrowserHosts(ctx, credential.Form.BrowserHosts)
+		}()
+		result := c.probeSignInTool(ctx, providerKey)
+		<-done
+		if len(reach) > 0 {
+			result.BrowserHosts = reach
+		}
+		return result
 	}
 	if baseURL == "" {
 		result.Status = "unreachable"

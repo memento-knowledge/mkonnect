@@ -57,6 +57,10 @@ spec:
               value: {{ .Values.config.protocolVersion | quote }}
             - name: KEY_FILE
               value: {{ .Values.config.keyFile | quote }}
+            {{- if .Values.config.maxStreams }}
+            - name: MAX_STREAMS
+              value: {{ .Values.config.maxStreams | quote }}
+            {{- end }}
             {{- if .Values.credentials.secretName }}
             - name: CREDS_FILE
               value: {{ printf "/etc/mkonnect/%s" (required "credentials.key is required when credentials.secretName is set" .Values.credentials.key) | quote }}

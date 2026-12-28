@@ -109,6 +109,52 @@ A `web_sign_in` or `web_sign_out` whose `tool` or `owner` is malformed is droppe
 | `connector_busy` | Both sign-in slots are in use, or the connector is shutting down. |
 | `critical_patch_required` | The connector has suspended sign-ins pending a critical security update. |
 
+### Browser-reach streams
+
+A sign-in-only tool with [browser hosts](docs/setup.md#browser-reach) also carries the platform browser's TLS bytes to those hosts, so the browser can load an application that only the connector's network can reach. The connector opens a stream only to port 443 of a host in the tool's `--browser-hosts`, only while the tool has a live session from `web_sign_in` (a `test_connection` session does not count), and only when the TLS server name (SNI) of the stream's first record equals the opened host. It forwards that record unchanged and never reads or changes the bytes after it. Every stream of a tool closes when the tool's last live session ends (sign-out, expiry, or a reload that changed the tool).
+
+Four JSON text messages control a stream. A control message is at most 4 KiB.
+
+| Message | Direction | Fields |
+|---|---|---|
+| `stream_open` | gateway → connector | `stream_id` (unsigned 32-bit, not 0, unique on the connection), `tool`, `host`, `port`, `stream_window` (the first window the gateway grants, 1 byte to 1 MiB) |
+| `stream_opened` | connector → gateway | `stream_id`, `stream_window` (the first window the connector grants: 256 KiB) |
+| `stream_refused` | connector → gateway | `stream_id`, `reason` |
+| `stream_close` | either way | `stream_id`, `reason` |
+
+Bytes and flow control are binary WebSocket messages, one frame per message: a 9-byte header, then, for a data frame only, the payload.
+
+| Bytes | Meaning |
+|---|---|
+| 0 | Frame type: `1` data, `2` window |
+| 1-4 | `stream_id`, big endian |
+| 5-8 | Big endian: the payload length of a data frame (1 byte to 64 KiB), or the increment of a window frame (1 byte to 1 MiB; no payload) |
+
+Each side may send only as many data bytes as the other has granted (the first window, then window frames). A grant may not raise a stream's open window above 1 MiB. The connector checks each header before it reads or allocates the payload, and closes the stream with `protocol_error` when a length or increment is over its bound, data passes the granted window, or data arrives before `stream_opened`. A frame for an unknown stream gets a `stream_close` with `protocol_error`, except for a stream that closed a moment ago. A stream closes after 60 s without bytes either way, and after 900 s in all.
+
+| Reason | Meaning |
+|---|---|
+| `host_not_listed` | `host` is not in the tool's `--browser-hosts` (hosts are compared in lower case, exactly). |
+| `port_not_allowed` | `port` is not 443. |
+| `not_signed_in` | The tool has no live session, or it ended while the connector dialed. |
+| `tool_not_configured` | No sign-in-only tool of that name, or this connector does not serve streams. |
+| `connector_busy` | `MAX_STREAMS` streams are open. |
+| `critical_patch_required` | The connector has suspended new streams pending a critical security update. |
+| `dial_failed` | The host could not be resolved or reached on port 443. |
+| `server_name_mismatch` | The first record is not a TLS ClientHello whose server name equals `host`. |
+| `protocol_error` | A malformed or out-of-bound message or frame, a reused `stream_id`, or data past the window. |
+| `idle_timeout`, `max_duration` | The stream was idle for 60 s (or sent no ClientHello within 10 s), or ran for 900 s. |
+| `session_ended` | The tool's last live session ended. |
+| `upstream_closed` | The host closed the connection, or a write to it failed. |
+| `send_failed` | A frame to the gateway could not be written in time while the connection stayed up. |
+| `peer_closed`, `connection_ended` | Only in the connector's log: the gateway closed the stream, or the connection to the gateway ended. |
+
+JSON messages (sign-in replies, `connection_status`, the heartbeat's `health`) are written ahead of waiting stream frames, so stream data does not delay them by more than the frame being written.
+
+The connector logs each stream (tool, host, opening and closing time, bytes each way, reason), never its bytes.
+
+`test_connection` of a tool with browser hosts also dials each of them on port 443 (a TCP connection only) and adds `"browser_hosts":[{"host":...,"status":"reachable"|"unreachable"|"timeout","diagnostic":...}]` to its `test_result`. The diagnostic is an error class, never an address.
+
 ### Request paths
 
 The request `path` is forwarded with its percent-encoding **preserved**, so the request-target the upstream receives is the one the platform sent (after any base-URL path prefix is prepended) — provided it round-trips cleanly (see the fallback below). A single `%2F` reaches the upstream as `%2F`, not as a decoded `/`.
@@ -139,6 +185,7 @@ Runtime configuration comes from environment variables (internal-tool credential
 | `PROTOCOL_VERSION` | no | Wire protocol version to negotiate. Defaults to `v1`. |
 | `CREDS_FILE` | no | Path to the local credential store written by `connector config set`. Defaults to `/data/credentials.json`. |
 | `WEB_SESSIONS_FILE` | no | Where the connector keeps the owner and expiry of each web sign-in session (never a session value), so that a restart still refuses other owners until those sessions expire. Defaults to `web-sessions.json` in the directory of `KEY_FILE`, which is the data volume; it must be writable. A file that cannot be parsed stops the connector at startup. See [Sign-in-only tools](docs/setup.md#sign-in-only-tools). |
+| `MAX_STREAMS` | no | Most [browser-reach streams](#browser-reach-streams) open at once. Defaults to `32`, which is also the minimum; a lower or non-numeric value stops the connector at startup. Helm: `config.maxStreams`. |
 | `PLUGIN_<NAME>` | no | Base URL of an internal service to expose as plugin `<name>` (lowercased), e.g. `PLUGIN_JENKINS=http://jenkins.internal:8080`. Must be an absolute `http://` or `https://` URL. Use this for endpoints that need no local credential; for endpoints requiring a token, use `connector config set` instead (see below). |
 | `ALLOW_INSECURE_GATEWAY` | no | Local development escape hatch. Setting this to `true` permits `ws://` only when `GATEWAY_URL` targets `localhost` or a loopback IP address. Never enable it in production. |
 
@@ -292,10 +339,11 @@ CI (see [.github/workflows/ci.yml](.github/workflows/ci.yml)) runs tests, a lint
 | [`internal/config`](internal/config) | Environment-variable configuration loading and validation. |
 | [`internal/auth`](internal/auth) | ML-DSA-65 key storage (`keystore.go`) and challenge signing (`mldsa.go`). |
 | [`internal/ws`](internal/ws) | WebSocket client: handshake, reconnect-with-backoff, heartbeat, and the `http_request` / `connection_status` / `test_connection` dispatch loop. |
+| [`internal/browserreach`](internal/browserreach) | Browser-reach streams: the open checks, the TLS server-name check, flow control and the byte relay. |
 | [`internal/plugin`](internal/plugin) | Plugin registry (`PLUGIN_*` env vars) and the HTTP reverse-proxy handler that injects local credentials. |
 | [`internal/creds`](internal/creds) | Local credential store (`credentials.json`) — atomic, `0600`, reloadable. |
 | [`internal/cli`](internal/cli) | The `connector config` / `connector status` subcommands. |
-| [`internal/proto`](internal/proto) | JSON message types for the mkonnect ↔ Bridge Gateway protocol. |
+| [`internal/proto`](internal/proto) | JSON message types and the binary stream frames of the mkonnect ↔ Bridge Gateway protocol. |
 | [`internal/version`](internal/version) | Build-time connector version, reported in the handshake. |
 | [`charts/mkonnect`](charts/mkonnect) | Helm chart for Kubernetes deployment. |
 

@@ -12,6 +12,9 @@ config:
   connectorId: ""          # required: UUID of this connector
   protocolVersion: "v1"
   keyFile: "/data/key"     # path inside container for ML-DSA-65 private key
+  # Most browser-reach streams open at once (MAX_STREAMS). Empty keeps the default,
+  # 32, which is also the minimum. See docs/setup.md#browser-reach.
+  maxStreams: ""
 
   # One-time registration token from the Memento portal. It is only needed on
   # first start; once the connector has registered it is no longer used.

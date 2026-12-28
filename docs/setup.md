@@ -718,6 +718,60 @@ is refused, so the file does not load until it is corrected. The file needs this
 }
 ```
 
+### Browser reach
+
+Browser reach lets the platform's browser load the application of a sign-in-only tool when its
+hosts resolve or answer only inside your network. The browser still runs in Memento's cloud: the
+connector carries its TLS bytes to the hosts you list. TLS stays end to end between that browser
+and the application, so the connector never sees the pages.
+
+It is off until you list hosts. Add `--browser-hosts` to the tool's `config set` command (pass the
+other recipe flags again, as for any change):
+
+```bash
+mkonnect connector config set "$TOOL_NAME" ... \
+    --browser-hosts app.example.test,api.example.test
+```
+
+- **Which hosts.** Every host the application's pages load from your network: usually the page
+  host and its API host. To find them, open the application in a browser, sign in, and read the
+  domains in the developer tools' Network tab. Hosts that the internet can reach (a public login
+  host or a CDN) do not need to be listed: the browser reaches them directly. Each entry is a
+  lower-case DNS name with no port; at most 32.
+- **Which hosts not to list.** A stream opens only when the browser's TLS server name equals the
+  listed host, but the connector cannot see the HTTP `Host` header inside TLS. If a listed host's
+  address also serves other sites (a shared ingress or load balancer), code in the browser could
+  reach those sites through the same address. List only hosts whose address serves nothing you
+  would not expose to the signed-in check.
+- **When.** A stream opens only while the tool has a live session that the platform signed in
+  (not the short session of a connection test), and every stream of the tool closes when its last
+  session ends. The base URL host and `--login-host` are not reachable unless you list them.
+- **Port and network.** Only port 443. The connector resolves each name in your network and
+  connects directly, never through an `HTTPS_PROXY`.
+- **TLS inspection.** If a TLS-inspecting proxy or firewall sits between the connector and a
+  listed host, the browser sees the inspection certificate instead of the application's and
+  refuses it. Exclude the listed hosts from inspection for the connector's host. To check, run
+  this on the connector's host and confirm the issuer is the application's own certificate
+  authority:
+
+  ```bash
+  openssl s_client -connect app.example.test:443 -servername app.example.test </dev/null 2>/dev/null \
+      | openssl x509 -noout -issuer -subject
+  ```
+
+- **Capacity.** At most `MAX_STREAMS` streams are open at once (default and minimum 32; Helm:
+  `config.maxStreams`). A page load uses several.
+- **Test connection.** A test from the portal also reports, for each listed host, whether the
+  connector reaches it on port 443.
+- **Logs.** The connector logs each stream: tool, host, opening and closing time, bytes each way,
+  and why it closed. It never logs the bytes themselves. Read these logs to debug a check that
+  could not load a page.
+- **Platform.** Streams need a platform release that supports browser reach. With an older
+  platform, `--browser-hosts` has no effect.
+
+> **Upgrade and rollback.** A credentials file whose recipe has `browser_hosts` needs this release
+> or later; an older connector refuses the whole file. Remove `browser_hosts` before rolling back.
+
 ## Token rules
 
 - **Stdin only.** Tokens must be supplied through `--token-stdin`. A `--token <value>` flag is

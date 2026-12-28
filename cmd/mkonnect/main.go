@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/memento-knowledge/mkonnect/internal/auth"
+	"github.com/memento-knowledge/mkonnect/internal/browserreach"
 	"github.com/memento-knowledge/mkonnect/internal/cli"
 	"github.com/memento-knowledge/mkonnect/internal/config"
 	"github.com/memento-knowledge/mkonnect/internal/creds"
@@ -76,6 +77,10 @@ func main() {
 		log.Fatalf("mkonnect: web session table load failed: %v", err)
 	}
 	client.SetWebSignIn(webSessions)
+
+	reach := browserreach.NewManager(browserreach.Config{MaxStreams: cfg.MaxStreams}, store, webSessions, client.CriticalPatchRequired)
+	webSessions.SetIdleHook(reach.CloseTool)
+	client.SetBrowserReach(reach)
 	defer webSessions.Shutdown(shutdownSignOutTimeout)
 
 	go func() {
