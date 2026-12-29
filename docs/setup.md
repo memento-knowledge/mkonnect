@@ -760,7 +760,7 @@ mkonnect connector config set "$TOOL_NAME" ... \
   ```
 
 - **Capacity.** At most `MAX_STREAMS` streams are open at once (default and minimum 32; Helm:
-  `config.maxStreams`). A page load uses several.
+  `config.maxStreams`, in chart `0.3.11` and later). A page load uses several.
 - **Test connection.** A test from the portal also reports, for each listed host, whether the
   connector reaches it on port 443.
 - **Logs.** The connector logs each stream: tool, host, opening and closing time, bytes each way,
@@ -769,8 +769,9 @@ mkonnect connector config set "$TOOL_NAME" ... \
 - **Platform.** Streams need a platform release that supports browser reach. With an older
   platform, `--browser-hosts` has no effect.
 
-> **Upgrade and rollback.** A credentials file whose recipe has `browser_hosts` needs this release
-> or later; an older connector refuses the whole file. Remove `browser_hosts` before rolling back.
+> **Upgrade and rollback.** A credentials file whose recipe has `browser_hosts` needs `20261229.0`
+> (chart `0.3.11`) or later; an older connector refuses the whole file. Remove `browser_hosts`
+> before rolling back.
 
 ## Token rules
 

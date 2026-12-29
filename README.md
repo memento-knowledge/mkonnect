@@ -185,7 +185,7 @@ Runtime configuration comes from environment variables (internal-tool credential
 | `PROTOCOL_VERSION` | no | Wire protocol version to negotiate. Defaults to `v1`. |
 | `CREDS_FILE` | no | Path to the local credential store written by `connector config set`. Defaults to `/data/credentials.json`. |
 | `WEB_SESSIONS_FILE` | no | Where the connector keeps the owner and expiry of each web sign-in session (never a session value), so that a restart still refuses other owners until those sessions expire. Defaults to `web-sessions.json` in the directory of `KEY_FILE`, which is the data volume; it must be writable. A file that cannot be parsed stops the connector at startup. See [Sign-in-only tools](docs/setup.md#sign-in-only-tools). |
-| `MAX_STREAMS` | no | Most [browser-reach streams](#browser-reach-streams) open at once. Defaults to `32`, which is also the minimum; a lower or non-numeric value stops the connector at startup. Helm: `config.maxStreams`. |
+| `MAX_STREAMS` | no | Most [browser-reach streams](#browser-reach-streams) open at once. Defaults to `32`, which is also the minimum; a lower or non-numeric value stops the connector at startup. Helm: `config.maxStreams`, in chart `0.3.11` and later. |
 | `PLUGIN_<NAME>` | no | Base URL of an internal service to expose as plugin `<name>` (lowercased), e.g. `PLUGIN_JENKINS=http://jenkins.internal:8080`. Must be an absolute `http://` or `https://` URL. Use this for endpoints that need no local credential; for endpoints requiring a token, use `connector config set` instead (see below). |
 | `ALLOW_INSECURE_GATEWAY` | no | Local development escape hatch. Setting this to `true` permits `ws://` only when `GATEWAY_URL` targets `localhost` or a loopback IP address. Never enable it in production. |
 
