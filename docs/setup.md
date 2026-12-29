@@ -769,8 +769,9 @@ mkonnect connector config set "$TOOL_NAME" ... \
 - **Platform.** Streams need a platform release that supports browser reach. With an older
   platform, `--browser-hosts` has no effect.
 
-> **Upgrade and rollback.** A credentials file whose recipe has `browser_hosts` needs this release
-> or later; an older connector refuses the whole file. Remove `browser_hosts` before rolling back.
+> **Upgrade and rollback.** A credentials file whose recipe has `browser_hosts` needs `20261229.0`
+> (chart `0.3.11`) or later; an older connector refuses the whole file. Remove `browser_hosts`
+> before rolling back.
 
 ## Token rules
 
