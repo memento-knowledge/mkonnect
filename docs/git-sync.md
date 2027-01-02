@@ -159,6 +159,9 @@ Two behaviours follow from "mirror the branches and tags as they are":
   Unauthenticated pulls from a public registry are rate-limited by its provider: pull the image
   by digest from one place, or authenticate to the registry, rather than pulling it from many
   nodes at once.
+- **A data volume that supports file locks (`flock`).** Local disks and the usual block-storage
+  classes do. The connector locks its signing key files when it changes them. The
+  [preflight check](#check-the-host-before-the-first-start-preflight) tests this.
 - **CPU architecture `linux/amd64`.** The release workflow builds the git-sync image on an amd64
   runner with a single-platform `docker build` (see [`Dockerfile.gitsync`](../Dockerfile.gitsync)),
   as it does the API connector's image, which the [Installation guide](installation.md) describes

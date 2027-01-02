@@ -32,7 +32,8 @@ The connector is deliberately lightweight. A single instance needs:
 - **A small persistent volume** for the connector's private key and local credential store (a
   Docker volume, or a `PersistentVolumeClaim`; the chart default is `1Gi`, though it uses far
   less). The connector makes the key at registration and uses it on every reconnect; losing it means
-  re-registering. The chart's volume is `ReadWriteOnce`, so it can be attached to one node at a time.
+  re-registering. The volume must support file locks
+  (`flock`), which local disks and the usual block-storage classes do. The chart's volume is `ReadWriteOnce`, so it can be attached to one node at a time.
   If an updated pod can start on another node, set the chart value `strategy.type` to `Recreate`
   (`--set strategy.type=Recreate`), which stops the old pod before the new one starts; otherwise the
   update can wait forever for the volume. The connector is disconnected for that short time. The
