@@ -14,7 +14,7 @@ import (
 )
 
 // The checks in this file cover what the connector needs to register with the gateway: its
-// connector ID, the signing key it keeps once registered, and the one-time registration token it
+// connector ID, the signing key it makes and keeps, and the one-time registration token it
 // presents before then. Nothing here contacts the platform. A registration token is never read for
 // its value: its presence, readability and file mode are all that is judged, and no detail or remedy
 // carries the token, the path it came from, or any raw error.
@@ -39,13 +39,15 @@ type enrolment int
 
 const (
 	notEnrolled      enrolment = iota // no key file: the connector will register
+	unconfirmed                       // only a candidate key: it registered, or tried to, without an answer
 	enrolled                          // a key file exists
 	enrolmentUnknown                  // the key file could not be judged, so neither is known
 )
 
 // checkKeyFile judges the signing key's place, with the daemon's own path rule and key store. It also
 // reports whether the connector is already enrolled, which is when a key file exists: the registration
-// token is needed only before that. A key that cannot be read or parsed leaves enrolment unknown.
+// token is needed only before that. A candidate key alone means that a registration was started and
+// not confirmed. A key that cannot be read or parsed leaves enrolment unknown.
 //
 // With a key present, the daemon's loader gives the verdict: it refuses a key accessible by anyone but
 // its owner, so this fails closed on a loose mode rather than tightening it (it may be running as
@@ -78,6 +80,9 @@ func checkKeyFile() (res checkResult, state enrolment) {
 			r.Detail = fmt.Sprintf("%s holds the signing key (this connector is already enrolled), but it is owned by uid %d, not by uid %d, who ran this check; the connector can read it only if it runs as its owner", path, owner, os.Geteuid())
 			r.Remedy = "run preflight as the user the connector runs as; a result for another user, root included, does not show what the connector will see"
 		}
+		if r.Status == statusPass {
+			warnIfKeyCannotBeReplaced(&r, ks, path)
+		}
 		return r, enrolled
 	case errors.Is(err, auth.ErrUnsafeKeyPermissions):
 		// Do not delete a key to get past this: it cannot be recreated, only registered again.
@@ -105,6 +110,21 @@ func checkKeyFile() (res checkResult, state enrolment) {
 
 	// No key yet: the connector will register and must be able to save one.
 	dir := filepath.Dir(path)
+	_, haveCandidate, err := ks.LoadCandidate()
+	if err != nil && !errors.Is(err, auth.ErrDamagedCandidate) {
+		// A damaged candidate is replaced by the connector; any other error stops it from registering.
+		r.Status = statusFail
+		r.Detail = fmt.Sprintf("%s, the key of a registration that is not confirmed yet, cannot be used: it must be a regular file that only its owner can access", ks.CandidatePath())
+		r.Remedy = "run preflight as the user the connector runs as; if it still fails, run `chmod 600` on the file as its owner. Do not delete it: the gateway may have accepted that key already"
+		return r, enrolmentUnknown
+	}
+	if haveCandidate {
+		r.Status, r.Detail, r.Remedy = keyDirProbe(ks, dir)
+		if r.Status == statusPass {
+			r.Detail = fmt.Sprintf("registration not confirmed yet: %s holds the key this connector made, and it becomes the signing key when the gateway confirms it", ks.CandidatePath())
+		}
+		return r, unconfirmed
+	}
 	switch info, err := os.Stat(dir); {
 	case err == nil && !info.IsDir():
 		r.Status = statusFail
@@ -120,7 +140,7 @@ func checkKeyFile() (res checkResult, state enrolment) {
 		r.Remedy = "create it as the user the connector runs as (mode 0700) and run preflight again to test it"
 	case errors.Is(err, fs.ErrNotExist):
 		r.Status = statusFail
-		r.Detail = fmt.Sprintf("%s does not exist, and the connector's user cannot create it, so registration would fail and spend the registration token", dir)
+		r.Detail = fmt.Sprintf("%s does not exist, and the connector's user cannot create it, so registration would fail", dir)
 		r.Remedy = "mount a writable persistent volume there (a read-only root file system cannot create it), or point " + gitsync.KeyFileEnv + " at a path on one"
 	default:
 		r.Status = statusFail
@@ -128,6 +148,29 @@ func checkKeyFile() (res checkResult, state enrolment) {
 		r.Remedy = "check the volume mount and its permissions for the user the connector runs as"
 	}
 	return r, notEnrolled
+}
+
+// warnIfKeyCannotBeReplaced turns a passing verdict for an enrolled connector into a warning when the
+// connector could not replace its key if the gateway asked it to. It keeps working with the key it has.
+func warnIfKeyCannotBeReplaced(r *checkResult, ks *auth.KeyStore, path string) {
+	if _, _, err := ks.LoadCandidate(); err != nil && !errors.Is(err, auth.ErrDamagedCandidate) {
+		r.Status = statusWarn
+		r.Detail = fmt.Sprintf("%s holds the signing key (this connector is already enrolled), but %s, the new key that is to replace it, cannot be used: it must be a regular file that only its owner can access", path, ks.CandidatePath())
+		r.Remedy = "run `chmod 600` on the new key as its owner. Do not delete it: the gateway may have accepted that key already"
+		return
+	}
+	dir := filepath.Dir(path)
+	if err := ks.ProbeWritable(); err != nil {
+		reason := "is not writable by the user who ran this check"
+		if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
+			reason = "has no free space"
+		} else if errors.Is(err, syscall.EROFS) {
+			reason = "is on a read-only file system"
+		}
+		r.Status = statusWarn
+		r.Detail = fmt.Sprintf("%s holds the signing key (this connector is already enrolled), but %s %s: the connector works, but it cannot replace its key when the gateway asks it to", path, dir, reason)
+		r.Remedy = "make the directory writable by the user the connector runs as, with room for a second key (and mount the data volume read-write for this check)"
+	}
 }
 
 // fileOwner returns the uid that owns path.
@@ -157,12 +200,12 @@ func keyProbeVerdict(err error, dir string) (checkStatus, string, string) {
 		return statusPass, fmt.Sprintf("not enrolled yet; %s is writable and has room for the signing key (a probe file of the key's size was written and removed)", dir), ""
 	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
 		return statusFail, fmt.Sprintf("%s has no free space for the signing key", dir),
-			"free space on that volume, or give it more; registration spends the one-time registration token and needs to save the key"
+			"free space on that volume, or give it more; the connector does not register until it can save the key"
 	case errors.Is(err, syscall.EROFS):
 		return statusFail, fmt.Sprintf("%s is on a read-only file system, so the signing key cannot be saved", dir),
 			"mount the data volume read-write, for this check as well as for the connector (a `:ro` mount cannot be used for the connector's own start)"
 	default:
-		return statusFail, fmt.Sprintf("%s is not writable by uid %d, so registration would fail and spend the registration token", dir, os.Geteuid()),
+		return statusFail, fmt.Sprintf("%s is not writable by uid %d, so registration would fail", dir, os.Geteuid()),
 			"make the directory writable by the user the connector runs as (for Docker, a volume mounted at /data; for Kubernetes, the pod's fsGroup), and run preflight again"
 	}
 }
@@ -204,6 +247,10 @@ func checkRegistrationToken(state enrolment) checkResult {
 		r.Status = statusWarn
 		r.Detail = "a registration token is still configured, but the connector is already enrolled and no longer needs it"
 		r.Remedy = "remove it (see \"Remove the registration token\" in the git-sync guide), so a spent credential is not left on the host"
+	case state == unconfirmed && src == config.RegistrationTokenNone:
+		r.Status = statusWarn
+		r.Detail = "no registration token is configured, and the registration is not confirmed yet: the connector can finish it only if the gateway already accepted its key"
+		r.Remedy = "start the connector; if the gateway refuses it, set REGISTRATION_TOKEN_FILE to the file holding a new registration token from the portal"
 	case src == config.RegistrationTokenFile:
 		r.Status = statusPass
 		r.Detail = "REGISTRATION_TOKEN_FILE is a usable file with a safe mode (its content is neither shown nor sent anywhere)"

@@ -455,3 +455,98 @@ func TestKeyProbeVerdict(t *testing.T) {
 		})
 	}
 }
+
+// candidateKey saves a candidate beside the path KEY_FILE names, as an unconfirmed registration does.
+func candidateKey(t *testing.T) string {
+	t.Helper()
+	ks := auth.NewKeyStore(os.Getenv("KEY_FILE"))
+	if _, err := ks.CreateCandidate(); err != nil {
+		t.Fatal(err)
+	}
+	return ks.CandidatePath()
+}
+
+func TestPreflightCandidateKey(t *testing.T) {
+	t.Run("without a key: registration not confirmed yet", func(t *testing.T) {
+		readyEnv(t)
+		candidateKey(t)
+		doc, _, err := runPreflightJSON(t)
+		c := wantStatus(t, doc, "key-file", "pass")
+		wantStatus(t, doc, "registration-token", "pass")
+		if err != nil || !strings.Contains(c.Detail, "not confirmed yet") {
+			t.Errorf("detail %q, err %v", c.Detail, err)
+		}
+	})
+	t.Run("without a key or a token only warns", func(t *testing.T) {
+		readyEnv(t)
+		candidateKey(t)
+		t.Setenv("REGISTRATION_TOKEN_FILE", "")
+		doc, _, err := runPreflightJSON(t)
+		c := wantStatus(t, doc, "registration-token", "warn")
+		if err != nil || c.Remedy == nil {
+			t.Errorf("the gateway may know the key already, so this must not fail the run: %v", err)
+		}
+	})
+	t.Run("damaged, without a key: not enrolled", func(t *testing.T) {
+		readyEnv(t)
+		if err := os.WriteFile(os.Getenv("KEY_FILE")+".next", nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		doc, _, _ := runPreflightJSON(t)
+		if c := wantStatus(t, doc, "key-file", "pass"); !strings.Contains(c.Detail, "not enrolled yet") {
+			t.Errorf("detail %q", c.Detail)
+		}
+	})
+	t.Run("readable by others, without a key: fails and is left alone", func(t *testing.T) {
+		readyEnv(t)
+		path := candidateKey(t)
+		if err := os.Chmod(path, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		doc, _, err := runPreflightJSON(t)
+		c := wantStatus(t, doc, "key-file", "fail")
+		if err == nil || c.Remedy == nil || !strings.Contains(*c.Remedy, "Do not delete") {
+			t.Errorf("want a failure whose remedy says not to delete the key: %v %v", err, c.Remedy)
+		}
+		if _, err := os.Stat(path); err != nil {
+			t.Error("preflight must not remove the candidate")
+		}
+	})
+	t.Run("beside a key: enrolled", func(t *testing.T) {
+		readyEnv(t)
+		enrolledKey(t)
+		candidateKey(t)
+		doc, _, err := runPreflightJSON(t)
+		wantStatus(t, doc, "key-file", "pass")
+		if err != nil {
+			t.Error(err)
+		}
+	})
+	t.Run("readable by others, beside a key: warns", func(t *testing.T) {
+		readyEnv(t)
+		enrolledKey(t)
+		if err := os.Chmod(candidateKey(t), 0o640); err != nil {
+			t.Fatal(err)
+		}
+		doc, _, err := runPreflightJSON(t)
+		c := wantStatus(t, doc, "key-file", "warn")
+		if err != nil || c.Remedy == nil {
+			t.Errorf("the connector works, so this must not fail the run: %v", err)
+		}
+	})
+}
+
+func TestPreflightEnrolledButKeyDirectoryNotWritable(t *testing.T) {
+	notRoot(t)
+	readyEnv(t)
+	dir := filepath.Dir(enrolledKey(t))
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	doc, _, err := runPreflightJSON(t)
+	c := wantStatus(t, doc, "key-file", "warn")
+	if err != nil || c.Remedy == nil || !strings.Contains(c.Detail, "cannot replace its key") {
+		t.Errorf("want a warning with a remedy and no failure: %q %v", c.Detail, err)
+	}
+}

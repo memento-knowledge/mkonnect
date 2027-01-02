@@ -831,6 +831,42 @@ own — you must tell it to reload:
 Either way the connector then pushes a fresh status report to the portal. Restarting the Docker
 container (`docker restart mkonnect`) also works and is equivalent to a reload.
 
+## The connector's key
+
+The connector identifies itself to Memento with an ML-DSA-65 key pair that it makes itself. Memento
+gets the public key. It never has the private key, and the private key is never sent over the
+connection. The git-sync connector has a key of its own, which works in the same way.
+
+| File | Content |
+|---|---|
+| `KEY_FILE` (`/data/key` in the image) | The current private key. Mode `0600`. |
+| `KEY_FILE` with `.next` appended (`/data/key.next`) | A new private key that the gateway has not confirmed yet. Mode `0600`. It is there for a short time during the first registration, and while the key is being replaced. |
+
+Do not delete either file. The gateway may have accepted the new key already, without the answer
+reaching the connector. The connector finishes by itself at its next connect, and then renames the
+file.
+
+**Replacement.** A connector that registered with an older version has a key that the gateway made.
+After you upgrade it, the gateway asks it to make its own. The connector saves the new key and offers
+it at its next reconnect; running requests are not interrupted, and you do not register again. The key
+directory must be writable, otherwise the connector logs a warning and keeps its current key.
+
+**Protect the volume.** Whoever has the private key can connect as this connector. Encrypt the data
+volume, and limit who can read it, its snapshots and its backups, which hold a copy of the key.
+
+**Restoring a backup.** If the key was replaced after the backup was made, the gateway refuses the
+restored key, and the connector must be registered again with a new token from the portal: stop it,
+move the restored `KEY_FILE` (and `KEY_FILE.next`, if there is one) out of the way, set the token and
+start it.
+
+### Going back to an older version
+
+An older version reads only `KEY_FILE`. Once a replacement is finished, that file holds the new key, so
+going back works. It fails only if the gateway accepted the new key, the answer was lost, and the older
+version started before the connector reconnected: `KEY_FILE.next` then holds the key that the gateway
+knows, and the older version is refused with `4001`. Install the newer version again. It repairs this by
+itself, without a new registration.
+
 ## Verify a tool from the portal
 
 After configuring a tool, open **Integrations → On-Prem Connector** (or the tool's integration

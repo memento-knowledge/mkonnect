@@ -17,6 +17,9 @@ import (
 // can tell the case apart without matching message text.
 var ErrUnsafeKeyPermissions = errors.New("key file has unsafe permissions")
 
+// errBadKeyContent marks a key file that was read but does not hold a key.
+var errBadKeyContent = errors.New("not an ML-DSA-65 private key")
+
 // KeyStore manages the on-disk ML-DSA-65 private key.
 type KeyStore struct {
 	path string
@@ -32,14 +35,19 @@ func NewKeyStore(path string) *KeyStore {
 // Returns (nil, false, nil) if the file does not exist.
 // Returns (nil, false, err) on read or parse errors.
 func (ks *KeyStore) Load() (*mldsa65.PrivateKey, bool, error) {
-	fd, err := unix.Open(ks.path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	return loadKeyFile(ks.path)
+}
+
+// loadKeyFile reads a private key file, refusing anything but an owner-only regular file.
+func loadKeyFile(path string) (*mldsa65.PrivateKey, bool, error) {
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, false, nil
 		}
 		return nil, false, fmt.Errorf("reading key file: %w", err)
 	}
-	f := os.NewFile(uintptr(fd), ks.path)
+	f := os.NewFile(uintptr(fd), path)
 	defer f.Close() //nolint:errcheck
 
 	info, err := f.Stat()
@@ -58,14 +66,14 @@ func (ks *KeyStore) Load() (*mldsa65.PrivateKey, bool, error) {
 	}
 	priv, err := UnmarshalPrivateKey(data)
 	if err != nil {
-		return nil, false, fmt.Errorf("parsing key file: %w", err)
+		return nil, false, fmt.Errorf("parsing key file: %w: %w", errBadKeyContent, err)
 	}
 	return priv, true, nil
 }
 
 // EnsureWritable verifies the connector can create the key file in its directory,
 // creating the directory if needed. It is used as a pre-flight check before first-run
-// registration: the gateway consumes the one-time registration token and issues the
+// registration: an older gateway consumes the one-time registration token and issues the
 // private key as soon as the connector registers, so if the key cannot be persisted the
 // token would be burned for nothing. It writes and removes a temporary probe file,
 // mirroring what Save does, so a success here predicts that Save will succeed.
@@ -100,37 +108,62 @@ func (k *KeyStore) ProbeWritable() error {
 	return nil
 }
 
-// Save writes the private key to disk with 0600 permissions.
+// Save writes the private key to disk with 0600 permissions, replacing any key there.
 // It creates parent directories as needed.
 func (k *KeyStore) Save(priv *mldsa65.PrivateKey) error {
 	if err := os.MkdirAll(filepath.Dir(k.path), 0700); err != nil {
 		return fmt.Errorf("create key dir: %w", err)
 	}
-	data := make([]byte, mldsa65.PrivateKeySize)
-	priv.Pack((*[mldsa65.PrivateKeySize]byte)(data))
-
 	// Write to temp file then rename for atomicity
-	dir := filepath.Dir(k.path)
-	tmp, err := os.CreateTemp(dir, ".key-*.tmp")
+	tmpName, err := k.writeTemp(priv)
 	if err != nil {
-		return fmt.Errorf("create temp key file: %w", err)
+		return err
 	}
-	tmpName := tmp.Name()
-	defer func() {
-		tmp.Close()
-		os.Remove(tmpName) // no-op if rename succeeded
-	}()
-	if err := tmp.Chmod(0600); err != nil {
-		return fmt.Errorf("set key file permissions: %w", err)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		return fmt.Errorf("write key data: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close temp key file: %w", err)
-	}
+	defer os.Remove(tmpName) //nolint:errcheck // no-op if rename succeeded
 	if err := os.Rename(tmpName, k.path); err != nil {
 		return fmt.Errorf("install key file: %w", err)
+	}
+	return k.syncDir()
+}
+
+// writeTemp writes priv to a new owner-only file in the key directory, flushed to the device, and
+// returns its name. The caller moves it into place and removes what is left.
+func (k *KeyStore) writeTemp(priv *mldsa65.PrivateKey) (name string, err error) {
+	tmp, err := os.CreateTemp(filepath.Dir(k.path), ".key-*.tmp")
+	if err != nil {
+		return "", fmt.Errorf("create temp key file: %w", err)
+	}
+	defer func() {
+		tmp.Close() //nolint:errcheck
+		if err != nil {
+			os.Remove(tmp.Name()) //nolint:errcheck
+		}
+	}()
+	if err := tmp.Chmod(0600); err != nil {
+		return "", fmt.Errorf("set key file permissions: %w", err)
+	}
+	if _, err := tmp.Write(packPrivateKey(priv)); err != nil {
+		return "", fmt.Errorf("write key data: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return "", fmt.Errorf("flush key data: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return "", fmt.Errorf("close temp key file: %w", err)
+	}
+	return tmp.Name(), nil
+}
+
+// syncDir flushes the key directory, so that a file moved into place survives a power loss. A file
+// system that cannot flush a directory is not an error.
+func (k *KeyStore) syncDir() error {
+	d, err := os.Open(filepath.Dir(k.path))
+	if err != nil {
+		return fmt.Errorf("open key dir: %w", err)
+	}
+	defer d.Close() //nolint:errcheck
+	if err := d.Sync(); err != nil && !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.ENOTSUP) {
+		return fmt.Errorf("flush key dir: %w", err)
 	}
 	return nil
 }

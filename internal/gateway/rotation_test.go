@@ -1,0 +1,532 @@
+package gateway_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
+	"github.com/coder/websocket"
+	"github.com/coder/websocket/wsjson"
+	"github.com/memento-knowledge/mkonnect/internal/auth"
+	"github.com/memento-knowledge/mkonnect/internal/gateway"
+)
+
+// fakeGateway keeps one connector's stored key and applies the gateway's side of the key handshake.
+// It verifies signatures with the literal context strings, not with mkonnect's helpers, and closes
+// each connection with going_away after an accepted handshake, so that Connect returns nil.
+type fakeGateway struct {
+	t *testing.T
+
+	old         bool              // an older gateway: ignores the new fields and makes the key itself
+	stored      []byte            // the connector's public key, packed
+	token       string            // the unspent registration token
+	gatewayMade bool              // the gateway made the stored key: ask for a new one
+	dropAnswer  bool              // accept the next HELLO, then close without answering
+	refuse      int               // refuse this many HELLOs before looking at them
+	hellos      []rotationHello   // every HELLO received
+	raw         []json.RawMessage // the same, as sent
+	srv         *httptest.Server
+}
+
+type rotationHello struct {
+	ConnectorID       string `json:"connector_id"`
+	RegistrationToken string `json:"registration_token"`
+	Signature         []byte `json:"signature"`
+	NewPublicKey      []byte `json:"new_public_key"`
+	NewKeyProof       []byte `json:"new_key_proof"`
+	RotationSignature []byte `json:"rotation_signature"`
+}
+
+// shape names what a HELLO presents, to compare sequences of them.
+func (h rotationHello) shape() string {
+	var parts []string
+	for _, f := range []struct {
+		name string
+		set  bool
+	}{
+		{"token", h.RegistrationToken != ""}, {"login", h.Signature != nil},
+		{"new", h.NewPublicKey != nil && h.NewKeyProof != nil}, {"rotation", h.RotationSignature != nil},
+	} {
+		if f.set {
+			parts = append(parts, f.name)
+		}
+	}
+	return strings.Join(parts, "+")
+}
+
+func newFakeGateway(t *testing.T) *fakeGateway {
+	g := &fakeGateway{t: t}
+	g.srv = httptest.NewServer(http.HandlerFunc(g.serve))
+	t.Cleanup(g.srv.Close)
+	return g
+}
+
+func (g *fakeGateway) serve(w http.ResponseWriter, r *http.Request) {
+	conn, err := websocket.Accept(w, r, nil)
+	if err != nil {
+		g.t.Errorf("accept: %v", err)
+		return
+	}
+	defer conn.CloseNow() //nolint:errcheck
+	ctx := r.Context()
+	var challenge [32]byte
+	_, _ = rand.Read(challenge[:])
+	if err := writeGatewayChallenge(ctx, conn, challenge); err != nil {
+		g.t.Errorf("write challenge: %v", err)
+		return
+	}
+	var raw json.RawMessage
+	if err := wsjson.Read(ctx, conn, &raw); err != nil { // the library's default limit, 32 KiB
+		g.t.Errorf("read hello: %v", err)
+		return
+	}
+	var hello rotationHello
+	if err := json.Unmarshal(raw, &hello); err != nil {
+		g.t.Errorf("hello: %v", err)
+		return
+	}
+	g.hellos, g.raw = append(g.hellos, hello), append(g.raw, raw)
+
+	answer := g.judge(hello, challenge)
+	if g.dropAnswer {
+		g.dropAnswer = false
+		return
+	}
+	if err := wsjson.Write(ctx, conn, answer); err != nil {
+		g.t.Errorf("write answer: %v", err)
+		return
+	}
+	if answer["type"] == "handshake_ok" {
+		_ = wsjson.Write(ctx, conn, map[string]string{"type": "going_away"})
+	}
+	_, _, _ = conn.Read(ctx)
+}
+
+func verify(pub []byte, context string, sig []byte, parts ...[]byte) bool {
+	var pk mldsa65.PublicKey
+	if len(sig) != mldsa65.SignatureSize || pk.UnmarshalBinary(pub) != nil {
+		return false
+	}
+	return mldsa65.Verify(&pk, bytes.Join(parts, nil), []byte(context), sig)
+}
+
+func (g *fakeGateway) judge(h rotationHello, challenge [32]byte) map[string]any {
+	refused := map[string]any{"type": "handshake_error", "code": 4001, "reason": "refused"}
+	ok := map[string]any{"type": "handshake_ok"}
+	if g.refuse > 0 {
+		g.refuse--
+		return refused
+	}
+	id := []byte(h.ConnectorID)
+	offered := !g.old && h.NewPublicKey != nil
+	if offered {
+		if !verify(h.NewPublicKey, "memento-bridge-new-key-proof-v1", h.NewKeyProof, challenge[:], id, h.NewPublicKey) {
+			return refused
+		}
+		if bytes.Equal(g.stored, h.NewPublicKey) {
+			ok["key_accepted"] = true
+			return ok
+		}
+	}
+	if h.RegistrationToken != "" {
+		if h.RegistrationToken != g.token {
+			return refused
+		}
+		g.token = ""
+		if offered {
+			g.stored, g.gatewayMade = h.NewPublicKey, false
+			ok["key_accepted"] = true
+			return ok
+		}
+		pub, priv, err := mldsa65.GenerateKey(rand.Reader)
+		if err != nil {
+			g.t.Fatal(err)
+		}
+		g.stored, g.gatewayMade = pub.Bytes(), true
+		ok["private_key"] = priv.Bytes()
+		return ok
+	}
+	if !verify(g.stored, "", h.Signature, challenge[:], id) {
+		return refused
+	}
+	if offered {
+		if !verify(g.stored, "memento-bridge-rotation-v1", h.RotationSignature, challenge[:], id, h.NewPublicKey) {
+			return refused
+		}
+		g.stored, g.gatewayMade = h.NewPublicKey, false
+		ok["key_accepted"] = true
+		return ok
+	}
+	if g.gatewayMade && !g.old {
+		ok["rotate_key"] = true
+	}
+	return ok
+}
+
+// connector is one mkonnect process with its key files.
+type connector struct {
+	t      *testing.T
+	g      *fakeGateway
+	path   string
+	client *gateway.Client
+}
+
+func newConnector(t *testing.T, g *fakeGateway, path, token string) *connector {
+	cfg := newTestConfig(g.srv.URL)
+	cfg.RegistrationToken = token
+	return &connector{t: t, g: g, path: path, client: gateway.NewClient(cfg, auth.NewKeyStore(path), noopHandler{})}
+}
+
+func (c *connector) connect() error { return c.client.Connect(context.Background()) }
+
+func (c *connector) mustConnect() {
+	c.t.Helper()
+	if err := c.connect(); err != nil {
+		c.t.Fatalf("Connect: %v", err)
+	}
+}
+
+func (c *connector) mustFail(want string) {
+	c.t.Helper()
+	if err := c.connect(); err == nil || !strings.Contains(err.Error(), want) {
+		c.t.Fatalf("Connect = %v, want an error containing %q", err, want)
+	}
+}
+
+// publicKeyIn returns the public key of the private key in path, or nil if there is no file.
+func publicKeyIn(t *testing.T, path string) []byte {
+	t.Helper()
+	priv, found, err := auth.NewKeyStore(path).Load()
+	if err != nil {
+		t.Fatalf("%s: %v", path, err)
+	}
+	if !found {
+		return nil
+	}
+	return auth.PublicKey(priv)
+}
+
+// wantSettled checks that KEY_FILE holds the key the gateway stores and that no candidate is left.
+func (c *connector) wantSettled() {
+	c.t.Helper()
+	if key := publicKeyIn(c.t, c.path); key == nil || !bytes.Equal(key, c.g.stored) {
+		c.t.Error("KEY_FILE does not hold the key the gateway stores")
+	}
+	if publicKeyIn(c.t, c.path+".next") != nil {
+		c.t.Error("a candidate file is left")
+	}
+}
+
+func (g *fakeGateway) wantShapes(want ...string) {
+	g.t.Helper()
+	var got []string
+	for _, h := range g.hellos {
+		got = append(got, h.shape())
+	}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		g.t.Errorf("HELLOs = %q, want %q", got, want)
+	}
+}
+
+// enrolled returns a connector whose key the gateway made, as every one enrolled before this was.
+func enrolled(t *testing.T) (*fakeGateway, *connector) {
+	g := newFakeGateway(t)
+	c := newConnector(t, g, filepath.Join(t.TempDir(), "key"), "")
+	priv := genPrivKey(t)
+	if err := auth.NewKeyStore(c.path).Save(priv); err != nil {
+		t.Fatal(err)
+	}
+	g.stored, g.gatewayMade = auth.PublicKey(priv), true
+	return g, c
+}
+
+func (c *connector) makeCandidate() {
+	c.t.Helper()
+	if _, err := auth.NewKeyStore(c.path).CreateCandidate(); err != nil {
+		c.t.Fatal(err)
+	}
+}
+
+func TestRegistersWithItsOwnKey(t *testing.T) {
+	g := newFakeGateway(t)
+	g.token = "tok"
+	c := newConnector(t, g, filepath.Join(t.TempDir(), "key"), "tok")
+	c.mustConnect()
+	c.wantSettled()
+	c.mustConnect() // the token is still configured, but must not be sent again
+	g.wantShapes("token+new", "login")
+}
+
+func TestRegistrationAnswerLost(t *testing.T) {
+	g := newFakeGateway(t)
+	g.token, g.dropAnswer = "tok", true
+	c := newConnector(t, g, filepath.Join(t.TempDir(), "key"), "tok")
+	c.mustFail("registration")
+	if publicKeyIn(t, c.path) != nil {
+		t.Fatal("an unconfirmed key must not become the current key")
+	}
+	// Restarted without the token: the gateway knows the key already.
+	c = newConnector(t, g, c.path, "")
+	c.mustConnect()
+	c.wantSettled()
+	g.wantShapes("token+new", "new")
+}
+
+func TestUnconfirmedRegistrationRefusedWithoutToken(t *testing.T) {
+	g := newFakeGateway(t)
+	c := newConnector(t, g, filepath.Join(t.TempDir(), "key"), "")
+	c.makeCandidate()
+	c.mustFail("REGISTRATION_TOKEN")
+	g.token = "fresh"
+	c = newConnector(t, g, c.path, "fresh")
+	c.mustConnect()
+	c.wantSettled()
+}
+
+func TestNoKeyNoCandidateNoTokenFailsBeforeDialing(t *testing.T) {
+	g := newFakeGateway(t)
+	c := newConnector(t, g, filepath.Join(t.TempDir(), "key"), "")
+	c.mustFail("REGISTRATION_TOKEN is not set")
+	g.wantShapes()
+}
+
+func TestRegistersWithAnOlderGateway(t *testing.T) {
+	g := newFakeGateway(t)
+	g.old, g.token = true, "tok"
+	c := newConnector(t, g, filepath.Join(t.TempDir(), "key"), "tok")
+	c.mustConnect()
+	c.wantSettled()
+	// The gateway is upgraded: the key it made is replaced at the connect after it asks.
+	g.old = false
+	before := g.stored
+	c.mustConnect()
+	c.mustConnect()
+	c.wantSettled()
+	if bytes.Equal(before, g.stored) {
+		t.Error("the key was not replaced")
+	}
+	g.wantShapes("token+new", "login", "login+new+rotation")
+}
+
+func TestRotatesAtTheNextConnect(t *testing.T) {
+	g, c := enrolled(t)
+	c.mustConnect() // returns only when the server ends the connection: rotate_key does not end it
+	if publicKeyIn(t, c.path+".next") == nil {
+		t.Fatal("no candidate was saved")
+	}
+	g.wantShapes("login")
+	c.mustConnect()
+	c.wantSettled()
+	c.mustConnect()
+	g.wantShapes("login", "login+new+rotation", "login")
+}
+
+func TestRotationAnswerLost(t *testing.T) {
+	g, c := enrolled(t)
+	c.makeCandidate()
+	g.dropAnswer = true
+	c.mustFail("read handshake response")
+	c.mustConnect()
+	c.wantSettled()
+	g.wantShapes("login+new+rotation", "login+new+rotation")
+}
+
+func TestOlderGatewayKeepsTheCandidate(t *testing.T) {
+	g, c := enrolled(t)
+	g.old = true
+	c.makeCandidate()
+	before := g.stored
+	c.mustConnect()
+	c.mustConnect()
+	if !bytes.Equal(publicKeyIn(t, c.path), before) || publicKeyIn(t, c.path+".next") == nil {
+		t.Error("an older gateway must leave both key files as they were")
+	}
+	g.old = false
+	c.mustConnect()
+	c.wantSettled()
+}
+
+// The gateway stored the candidate, the answer was lost, and the gateway was rolled back: it refuses
+// the current key, and only a plain login with the candidate gets in.
+func TestRolledBackGatewayAcceptsTheCandidateLogin(t *testing.T) {
+	g, c := enrolled(t)
+	c.makeCandidate()
+	g.dropAnswer = true
+	c.mustFail("read handshake response")
+	g.old = true
+	c.mustFail("4001")
+	c.mustFail("4001")
+	c.mustConnect()
+	c.wantSettled()
+	g.wantShapes("login+new+rotation", "login+new+rotation", "login", "login")
+}
+
+func TestRefusedLoginsTakeTurns(t *testing.T) {
+	g, c := enrolled(t)
+	c.makeCandidate()
+	current, candidate := publicKeyIn(t, c.path), publicKeyIn(t, c.path+".next")
+	g.refuse = 4
+	for range 4 {
+		c.mustFail("4001")
+	}
+	g.wantShapes("login+new+rotation", "login", "login", "login+new+rotation")
+	c.mustConnect() // plain login with the current key works, and the offer is made again after it
+	c.mustConnect()
+	c.wantSettled()
+	g.wantShapes("login+new+rotation", "login", "login", "login+new+rotation", "login", "login+new+rotation")
+	if !bytes.Equal(g.stored, candidate) || bytes.Equal(current, candidate) {
+		t.Error("the candidate was not accepted")
+	}
+}
+
+// Only a refusal changes how the keys are presented; a dropped connection does not.
+func TestDroppedConnectionKeepsTheLoginMode(t *testing.T) {
+	g, c := enrolled(t)
+	c.makeCandidate()
+	g.refuse = 2
+	g.dropAnswer = true
+	c.mustFail("read handshake response")
+	c.mustFail("4001")
+	c.mustConnect()
+	g.wantShapes("login+new+rotation", "login+new+rotation", "login")
+}
+
+func TestDamagedCandidateDoesNotStopTheConnector(t *testing.T) {
+	g, c := enrolled(t)
+	if err := os.WriteFile(c.path+".next", []byte("half"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c.mustConnect()
+	c.mustConnect()
+	c.wantSettled()
+	g.wantShapes("login", "login+new+rotation")
+}
+
+func TestDamagedCandidateIsReplacedAtRegistration(t *testing.T) {
+	g := newFakeGateway(t)
+	g.token = "tok"
+	c := newConnector(t, g, filepath.Join(t.TempDir(), "key"), "tok")
+	if err := os.WriteFile(c.path+".next", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c.mustConnect()
+	c.wantSettled()
+}
+
+// A candidate other users can read is not offered, and not deleted either: the gateway may have
+// accepted it already.
+func TestUnsafeCandidateDoesNotStopTheConnector(t *testing.T) {
+	g, c := enrolled(t)
+	c.makeCandidate()
+	if err := os.Chmod(c.path+".next", 0o640); err != nil {
+		t.Fatal(err)
+	}
+	c.mustConnect()
+	g.wantShapes("login")
+	if _, err := os.Stat(c.path + ".next"); err != nil {
+		t.Errorf("the candidate must be left alone: %v", err)
+	}
+}
+
+func TestUnwritableKeyDirectoryDoesNotStopTheConnector(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("file permissions are not enforced for root")
+	}
+	g, c := enrolled(t)
+	dir := filepath.Dir(c.path)
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0o700) //nolint:errcheck
+	c.mustConnect()
+	c.mustConnect()
+	g.wantShapes("login", "login")
+}
+
+// The gateway accepts the candidate, but the rename fails: the connection stands, and the next
+// connect repairs the files.
+func TestPromotionFailureIsRetried(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("file permissions are not enforced for root")
+	}
+	_, c := enrolled(t)
+	c.makeCandidate()
+	dir := filepath.Dir(c.path)
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	c.mustConnect()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c.mustConnect()
+	c.wantSettled()
+}
+
+// Two processes share one volume during a rolling update and take turns at every step.
+func TestTwoProcessesOnOneVolume(t *testing.T) {
+	g, a := enrolled(t)
+	b := newConnector(t, g, a.path, "")
+	a.mustConnect()
+	b.mustConnect() // is asked too, and finds the candidate that a made
+	a.mustConnect()
+	a.wantSettled()
+	b.mustConnect()
+	b.wantSettled()
+	g.wantShapes("login", "login+new+rotation", "login", "login")
+}
+
+func TestTwoProcessesRegisterAtOnce(t *testing.T) {
+	g := newFakeGateway(t)
+	g.token, g.dropAnswer = "tok", true
+	a := newConnector(t, g, filepath.Join(t.TempDir(), "key"), "tok")
+	b := newConnector(t, g, a.path, "tok")
+	a.mustFail("registration") // the gateway stored the key and spent the token
+	b.mustConnect()            // offers the same key, so the spent token does not matter
+	b.wantSettled()
+	a.mustConnect()
+	a.wantSettled()
+}
+
+// A confirmation for a key that was not offered must not change the key files.
+func TestPlainLoginIgnoresAStrayConfirmation(t *testing.T) {
+	_, c := enrolled(t)
+	before := publicKeyIn(t, c.path)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.CloseNow() //nolint:errcheck
+		_ = writeGatewayChallenge(r.Context(), conn, [32]byte{})
+		_, _, _ = conn.Read(r.Context())
+		_ = wsjson.Write(r.Context(), conn, map[string]any{"type": "handshake_ok", "key_accepted": true, "private_key": []byte("x")})
+		_ = wsjson.Write(r.Context(), conn, map[string]string{"type": "going_away"})
+		_, _, _ = conn.Read(r.Context())
+	}))
+	defer srv.Close()
+	c.client = gateway.NewClient(newTestConfig(srv.URL), auth.NewKeyStore(c.path), noopHandler{})
+	c.mustConnect()
+	if !bytes.Equal(publicKeyIn(t, c.path), before) {
+		t.Error("KEY_FILE changed")
+	}
+}
+
+// The gateway reads at most 32 KiB. The largest HELLO carries all three signatures.
+func TestLargestHelloFitsTheGatewaysLimit(t *testing.T) {
+	g, c := enrolled(t)
+	c.makeCandidate()
+	c.mustConnect()
+	g.wantShapes("login+new+rotation")
+	if size := len(g.raw[0]); size < 15<<10 || size > 20<<10 {
+		t.Errorf("the HELLO is %d bytes; want about 16 KiB, well below 32 KiB", size)
+	}
+}
