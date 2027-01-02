@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	"golang.org/x/sys/unix"
@@ -36,7 +37,32 @@ type KeyStore struct {
 
 // NewKeyStore creates a KeyStore backed by the given file path.
 func NewKeyStore(path string) *KeyStore {
-	return &KeyStore{path: path}
+	return &KeyStore{path: realPath(path)}
+}
+
+// realPath returns path with its directory absolute and free of symbolic links, as the system resolves
+// it, so that every file operation and every flush means the same directory. Cleaning the path as text
+// would not do: after a symbolic link, ".." leads to the parent of the link's target, and $PWD, which
+// os.Getwd prefers, can contain links itself. Trailing directories that do not exist yet are kept as
+// they are. A working directory that cannot be read leaves path relative, which syncDirs refuses.
+func realPath(path string) string {
+	dir, file := filepath.Split(path)
+	if !filepath.IsAbs(dir) {
+		wd, err := unix.Getwd()
+		if err != nil {
+			return path
+		}
+		dir = wd + "/" + dir
+	}
+	missing := ""
+	for dir = strings.TrimRight(dir, "/"); dir != ""; {
+		if real, err := filepath.EvalSymlinks(dir); err == nil {
+			return filepath.Join(real, missing, file)
+		}
+		i := strings.LastIndexByte(dir, '/')
+		dir, missing = strings.TrimRight(dir[:i], "/"), dir[i+1:]+"/"+missing
+	}
+	return filepath.Join("/", missing, file)
 }
 
 // Load reads the private key from disk.
@@ -198,12 +224,8 @@ func flushDir(dir string) error {
 // not be durable, because another process can have been stopped before it flushed the parent: syncDirs
 // sees to that.
 func (k *KeyStore) makeDir() error {
-	dir, err := filepath.Abs(filepath.Dir(k.path))
-	if err != nil {
-		return err
-	}
 	var missing []string
-	for d := dir; ; d = filepath.Dir(d) {
+	for d := filepath.Dir(k.path); ; d = filepath.Dir(d) {
 		_, err := os.Stat(d)
 		if err == nil {
 			break
@@ -233,19 +255,11 @@ func (k *KeyStore) makeDir() error {
 // did not flush, and nothing on disk tells such a directory from one made in advance, so a parent that
 // cannot be flushed is always an error.
 func (k *KeyStore) syncDirs() error {
-	// The directories that really hold the key, which a symbolic link in the path would hide.
-	dir, _ := filepath.Split(k.path)
-	if dir == "" {
-		dir = "."
+	if !filepath.IsAbs(k.path) {
+		return fmt.Errorf("%w: the working directory of %s is not known", ErrNotDurable, k.path)
 	}
-	dir, err := filepath.EvalSymlinks(dir)
-	if err == nil {
-		dir, err = filepath.Abs(dir)
-	}
-	if err == nil {
-		// Abs puts the working directory, which can contain links itself, before a relative path.
-		dir, err = filepath.EvalSymlinks(dir)
-	}
+	// Resolved again: a directory that did not exist when the path was resolved can be a link now.
+	dir, err := filepath.EvalSymlinks(filepath.Dir(k.path))
 	if err != nil {
 		return fmt.Errorf("%w: %w", ErrNotDurable, err)
 	}
@@ -264,15 +278,20 @@ func (k *KeyStore) syncDirs() error {
 }
 
 // isMountPoint reports whether dir, a path without symbolic links, is the root directory or on another
-// device than its parent. The entry for a mount point does not hold the key: the mount does.
+// mount than its parent. The entry for a mount point does not hold the key: the mount does.
 func isMountPoint(dir string) (bool, error) {
 	parent := filepath.Dir(dir)
 	if parent == dir {
 		return true, nil
 	}
-	var a, b unix.Stat_t
-	if err := errors.Join(unix.Lstat(dir, &a), unix.Lstat(parent, &b)); err != nil {
-		return false, err
-	}
-	return a.Dev != b.Dev, nil
+	a, errA := mountID(dir)
+	b, errB := mountID(parent)
+	return a != b, errors.Join(errA, errB)
+}
+
+// deviceID returns the device that dir is on.
+func deviceID(dir string) (uint64, error) {
+	var st unix.Stat_t
+	err := unix.Lstat(dir, &st)
+	return uint64(st.Dev), err
 }

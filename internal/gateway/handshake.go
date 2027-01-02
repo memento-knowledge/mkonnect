@@ -277,7 +277,7 @@ func (c *Client) withoutToken(keys keyPair, reason error) keyPair {
 			return keyPair{current: current}
 		}
 	}
-	slog.Warn("not using the registration token, because the key files could not be checked", "err", reason)
+	slog.Warn("not using the registration token, because the key files could not be checked or a key could not be saved", "err", reason)
 	keys.offer, keys.cannotRegister = false, reason
 	return keys
 }

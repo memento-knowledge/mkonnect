@@ -642,6 +642,35 @@ func TestTokenIsNotSentWhenTheKeyFileCannotBeChecked(t *testing.T) {
 	}
 }
 
+// The key directory becomes unwritable while the client waits for the challenge. The lock file can still
+// be opened, but a key that the gateway issues could not be saved, so the token must not be spent.
+func TestTokenIsNotSentWhenTheVolumeBecomesUnwritable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("file permissions are not enforced for root")
+	}
+	g := newFakeGateway(t)
+	g.token, g.old = "tok", true
+	c := newConnector(t, g, filepath.Join(t.TempDir(), "key"), "tok")
+	dir := filepath.Dir(c.path)
+	g.onDial = func() {
+		if err := os.Chmod(dir, 0o500); err != nil {
+			t.Error(err)
+		}
+	}
+	defer os.Chmod(dir, 0o700) //nolint:errcheck
+	c.mustFail("not writable")
+	g.wantShapes("login")
+	if g.token == "" {
+		t.Error("the token was spent")
+	}
+	g.onDial = nil
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c.mustConnect()
+	g.wantShapes("login", "token+new")
+}
+
 // The gateway accepted the registration, the answer was lost, and the volume is read-only now. The
 // token must not be used, because a key could not be saved, but the accepted key logs in.
 func TestAcceptedRegistrationLogsInFromAReadOnlyVolume(t *testing.T) {

@@ -404,6 +404,66 @@ func TestSyncFollowsTheRealDirectories(t *testing.T) {
 	}
 }
 
+// The shell's $PWD is a link, KEY_FILE starts with "..", and the directory that treating both as text
+// would give exists too: the key and every flush must go to the directory the system means.
+func TestRelativePathBelowALinkedWorkingDirectory(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, links := filepath.Join(root, "data"), filepath.Join(root, "links")
+	if err := errors.Join(os.MkdirAll(filepath.Join(data, "a"), 0o700), os.Mkdir(filepath.Join(data, "b"), 0o700),
+		os.MkdirAll(filepath.Join(links, "b"), 0o700), os.Symlink(filepath.Join(data, "a"), filepath.Join(links, "keys"))); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(filepath.Join(links, "keys"))
+	t.Setenv("PWD", filepath.Join(links, "keys"))
+	if wd, _ := os.Getwd(); wd != filepath.Join(links, "keys") {
+		t.Fatalf("the test does not have a linked working directory: %s", wd)
+	}
+	for _, path := range []string{filepath.Join("..", "b", "key"), filepath.Join("..", "b") + "/new/key", links + "/keys/../b/key"} {
+		ks := NewKeyStore(path)
+		if _, err := ks.CreateCandidate(nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(path + ".next"); err != nil { // as the system resolves the configured path
+			t.Errorf("KEY_FILE=%s: the candidate is elsewhere: %v", path, err)
+		}
+		if entries, _ := os.ReadDir(filepath.Join(links, "b")); len(entries) != 0 {
+			t.Errorf("KEY_FILE=%s: files in the wrong directory: %v", path, entries)
+		}
+		for _, d := range []string{filepath.Join(data, "b"), data} {
+			restore := failSync(t, d)
+			if err := ks.ReadyToOffer(); !errors.Is(err, syscall.EIO) {
+				t.Errorf("KEY_FILE=%s: ReadyToOffer = %v although %s cannot be flushed", path, err, d)
+			}
+			restore()
+		}
+	}
+}
+
+// The walk ends at a mount, also one from the same file system, because what is above it does not hold
+// the key.
+func TestSyncStopsAtTheMount(t *testing.T) {
+	ks := testStore(t)
+	dir := filepath.Dir(ks.path)
+	old := mountID
+	defer func() { mountID = old }()
+	mountID = func(d string) (uint64, error) {
+		if d == dir {
+			return 2, nil
+		}
+		return 1, nil
+	}
+	if _, err := ks.CreateCandidate(nil); err != nil {
+		t.Fatal(err)
+	}
+	failSync(t, filepath.Dir(dir))
+	if err := ks.ReadyToOffer(); err != nil {
+		t.Errorf("a directory above the mount was flushed: %v", err)
+	}
+}
+
 func TestDirectoryThatCannotBeFlushedIsRefused(t *testing.T) {
 	for _, errno := range []error{syscall.EINVAL, syscall.ENOTSUP} {
 		ks := testStore(t)
@@ -483,6 +543,11 @@ func TestWhileUnregistered(t *testing.T) {
 			t.Error("the lock was not held while sending")
 		}
 	}
+	restore := failSync(t, filepath.Dir(ks.path))
+	if err := ks.WhileUnregistered(send); !errors.Is(err, syscall.EIO) || sent != 0 {
+		t.Errorf("a key could not be saved: err %v, sent %d", err, sent)
+	}
+	restore()
 	if err := ks.WhileUnregistered(locked); err != nil || sent != 1 {
 		t.Errorf("no key: err %v, sent %d", err, sent)
 	}

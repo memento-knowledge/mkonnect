@@ -285,10 +285,11 @@ func (k *KeyStore) InstallKey(accepted, previous *mldsa65.PrivateKey) error {
 	return k.syncDirs()
 }
 
-// WhileUnregistered runs send while holding the lock, if there is no current key. It is for the HELLO
-// that carries the registration token: no other process can install a key before the token is out. It
-// returns ErrKeyChanged, without running send, when there is a current key, and any other error when
-// that could not be established.
+// WhileUnregistered runs send while holding the lock, if there is no current key and one can be saved.
+// It is for the HELLO that carries the registration token: no other process can install a key before the
+// token is out, and the token is not spent on a key that there is no room for. It returns ErrKeyChanged,
+// without running send, when there is a current key, and any other error when it cannot tell, or when a
+// key could not be saved.
 func (k *KeyStore) WhileUnregistered(send func()) error {
 	unlock, err := k.lock()
 	if err != nil {
@@ -299,6 +300,10 @@ func (k *KeyStore) WhileUnregistered(send func()) error {
 		return err
 	} else if found {
 		return ErrKeyChanged
+	}
+	// Checked again here: the volume can have changed, or filled up, since the candidate was saved.
+	if err := k.ProbeWritable(); err != nil {
+		return err
 	}
 	send()
 	return nil

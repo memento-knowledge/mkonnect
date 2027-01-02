@@ -542,6 +542,21 @@ func TestPreflightCandidateKey(t *testing.T) {
 	})
 }
 
+func TestPreflightUnconfirmedOnAnUnwritableVolumeKeepsTheStatus(t *testing.T) {
+	notRoot(t)
+	readyEnv(t)
+	dir := filepath.Dir(candidateKey(t))
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+	doc, _, err := runPreflightJSON(t)
+	c := wantStatus(t, doc, "key-file", "warn")
+	if err != nil || c.Remedy == nil || !strings.Contains(c.Detail, "not confirmed yet") || !strings.Contains(c.Detail, "not writable") {
+		t.Errorf("the connector may still log in, so this must warn and show both facts: %q %v", c.Detail, err)
+	}
+}
+
 func TestPreflightEnrolledButKeyDirectoryNotWritable(t *testing.T) {
 	notRoot(t)
 	readyEnv(t)

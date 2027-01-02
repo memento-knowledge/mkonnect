@@ -119,9 +119,12 @@ func checkKeyFile() (res checkResult, state enrolment) {
 		return r, enrolmentUnknown
 	}
 	if haveCandidate {
-		r.Status, r.Detail, r.Remedy = keyDirProbe(ks, dir)
-		if r.Status == statusPass {
-			r.Detail = fmt.Sprintf("registration not confirmed yet: %s holds the key this connector made, and it becomes the signing key when the gateway confirms it", ks.CandidatePath())
+		r.Status = statusPass
+		r.Detail = fmt.Sprintf("registration not confirmed yet: %s holds the key this connector made, and it becomes the signing key when the gateway confirms it", ks.CandidatePath())
+		if err := ks.ProbeWritable(); err != nil {
+			r.Status = statusWarn
+			r.Detail += fmt.Sprintf("; but %s %s, so the connector can log in only if the gateway knows that key already, and it can neither register nor make it the signing key", dir, keyDirProblem(err))
+			r.Remedy = "make the directory writable by the user the connector runs as, with room for a key (and mount the data volume read-write for this check)"
 		}
 		return r, unconfirmed
 	}
@@ -161,19 +164,25 @@ func warnIfKeyCannotBeReplaced(r *checkResult, ks *auth.KeyStore, path string) {
 	}
 	dir := filepath.Dir(path)
 	if err := ks.ProbeWritable(); err != nil {
-		reason := "is not writable by the user who ran this check"
-		if errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT) {
-			reason = "has no free space"
-		} else if errors.Is(err, syscall.EROFS) {
-			reason = "is on a read-only file system"
-		} else if errors.Is(err, auth.ErrNoFileLocks) {
-			reason = "is on a file system without file locks (flock)"
-		} else if errors.Is(err, auth.ErrNotDurable) {
-			reason = "cannot be flushed to disk"
-		}
 		r.Status = statusWarn
-		r.Detail = fmt.Sprintf("%s holds the signing key (this connector is already enrolled), but %s %s: the connector works, but it cannot replace its key when the gateway asks it to", path, dir, reason)
+		r.Detail = fmt.Sprintf("%s holds the signing key (this connector is already enrolled), but %s %s: the connector works, but it cannot replace its key when the gateway asks it to", path, dir, keyDirProblem(err))
 		r.Remedy = "make the directory writable by the user the connector runs as, with room for a second key (and mount the data volume read-write for this check)"
+	}
+}
+
+// keyDirProblem says what an error of the key directory probe means for that directory.
+func keyDirProblem(err error) string {
+	switch {
+	case errors.Is(err, syscall.ENOSPC), errors.Is(err, syscall.EDQUOT):
+		return "has no free space"
+	case errors.Is(err, syscall.EROFS):
+		return "is on a read-only file system"
+	case errors.Is(err, auth.ErrNoFileLocks):
+		return "is on a file system without file locks (flock)"
+	case errors.Is(err, auth.ErrNotDurable):
+		return "cannot be flushed to disk"
+	default:
+		return "is not writable by the user who ran this check"
 	}
 }
 
