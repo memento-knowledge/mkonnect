@@ -2,37 +2,102 @@ package auth
 
 // The candidate key: a key this connector made and has asked, or will ask, the gateway to accept.
 // It lives beside the current key until the gateway confirms it.
+//
+// Two processes can share the key directory, for example during a rolling update. Every change to
+// the key files is made under one lock, and after the state it relies on was read again under it.
 
 import (
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	"golang.org/x/sys/unix"
 )
 
-// candidateSuffix is appended to the key path to name the candidate file.
-const candidateSuffix = ".next"
+const (
+	candidateSuffix = ".next" // appended to the key path to name the candidate file
+	lockSuffix      = ".lock" // appended to the key path to name the lock file
+)
+
+// lockTimeout bounds the wait for another process, which holds the lock for a few file operations.
+const lockTimeout = 5 * time.Second
 
 // ErrDamagedCandidate is returned (wrapped) by LoadCandidate for a candidate file that does not hold
 // a working key. A candidate is published only once it is complete, so nothing usable is lost by
 // replacing such a file.
 var ErrDamagedCandidate = errors.New("candidate key file is damaged")
 
+// ErrKeyChanged is returned by CreateCandidate when the current key file is not what the caller
+// based its decision on: another process registered or replaced the key in the meantime.
+var ErrKeyChanged = errors.New("the key file was changed by another process")
+
 // CandidatePath returns the path of the candidate key file.
 func (k *KeyStore) CandidatePath() string { return k.path + candidateSuffix }
+
+// lock takes the lock that every change to the key files is made under. The lock file stays. A file
+// system that cannot lock files is an error: without it, one process could destroy a key another one
+// has just had accepted.
+func (k *KeyStore) lock() (unlock func(), err error) {
+	if err := os.MkdirAll(filepath.Dir(k.path), 0700); err != nil {
+		return nil, fmt.Errorf("create key dir: %w", err)
+	}
+	fd, err := unix.Open(k.path+lockSuffix, unix.O_RDWR|unix.O_CREAT|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("open key lock file: %w", err)
+	}
+	for deadline := time.Now().Add(lockTimeout); ; time.Sleep(20 * time.Millisecond) {
+		err := flock(fd, unix.LOCK_EX|unix.LOCK_NB)
+		if err == nil {
+			return func() { unix.Close(fd) }, nil //nolint:errcheck // closing releases the lock
+		}
+		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EINTR) || time.Now().After(deadline) {
+			unix.Close(fd) //nolint:errcheck
+			return nil, fmt.Errorf("lock the key files: %w", err)
+		}
+	}
+}
+
+// Keys is what the key files hold.
+type Keys struct {
+	Current   *mldsa65.PrivateKey // nil when there is no key file
+	Candidate *mldsa65.PrivateKey // nil when there is none, or none that can be used
+	// CandidateErr says why a candidate file cannot be used, as LoadCandidate does.
+	CandidateErr error
+}
+
+// afterCurrentRead is called by LoadKeys between its reads, for tests.
+var afterCurrentRead = func() {}
+
+// LoadKeys reads both key files. It needs no lock, so it also works on a read-only volume: when
+// another process changes the current key between the reads, both are read again.
+func (k *KeyStore) LoadKeys() (Keys, error) {
+	current, _, err := k.Load()
+	for range 5 {
+		if err != nil {
+			return Keys{}, err
+		}
+		afterCurrentRead()
+		candidate, _, candidateErr := k.LoadCandidate()
+		var again *mldsa65.PrivateKey
+		if again, _, err = k.Load(); err == nil && sameKey(current, again) {
+			return Keys{Current: current, Candidate: candidate, CandidateErr: candidateErr}, nil
+		}
+		current = again
+	}
+	if err != nil {
+		return Keys{}, err
+	}
+	return Keys{}, errors.New("the key files keep changing")
+}
 
 // LoadCandidate reads the candidate key. It reports (nil, false, nil) when there is none, an error
 // wrapping ErrDamagedCandidate when the file holds no working key, and any other error for a file
 // that could not be used but may still hold a good key. It never changes the file.
 func (k *KeyStore) LoadCandidate() (*mldsa65.PrivateKey, bool, error) {
-	return loadCandidateFile(k.CandidatePath())
-}
-
-func loadCandidateFile(path string) (*mldsa65.PrivateKey, bool, error) {
-	priv, found, err := loadKeyFile(path)
+	priv, found, err := loadKeyFile(k.CandidatePath())
 	if errors.Is(err, errBadKeyContent) {
 		return nil, false, fmt.Errorf("%w: %w", ErrDamagedCandidate, err)
 	}
@@ -60,118 +125,143 @@ func signsForItself(priv *mldsa65.PrivateKey) bool {
 	return mldsa65.Verify(&pub, msg, nil, sig)
 }
 
-// CreateCandidate makes a new key, saves it as the candidate and returns it. When a candidate
-// already exists, made by another process on the same volume, that one is returned instead, so that
-// all of them offer the gateway the same key. The file appears complete or not at all.
-func (k *KeyStore) CreateCandidate() (*mldsa65.PrivateKey, error) {
-	if err := os.MkdirAll(filepath.Dir(k.path), 0700); err != nil {
-		return nil, fmt.Errorf("create key dir: %w", err)
+// ReadyToOffer must succeed before a candidate that LoadKeys returned is offered to the gateway, which
+// may then accept no other key. It makes sure that the candidate survives a power loss: another process
+// may have published the file and not flushed its directory yet, or failed to. (The file itself is
+// flushed before it is published.) It also checks that the key could be installed as the current one,
+// because an older version on the same volume reads only that.
+func (k *KeyStore) ReadyToOffer() error {
+	unlock, err := k.lock()
+	if err != nil {
+		return err
 	}
-	priv, err := GenerateKey()
+	defer unlock()
+	if err := k.ProbeWritable(); err != nil {
+		return err
+	}
+	return k.syncDirs()
+}
+
+// CreateCandidate returns the candidate that goes with current (nil for a connector that has yet to
+// register), making one if there is none or a damaged one. It returns ErrKeyChanged when the key file
+// does not hold current any more. The candidate it returns is saved durably.
+func (k *KeyStore) CreateCandidate(current *mldsa65.PrivateKey) (*mldsa65.PrivateKey, error) {
+	unlock, err := k.lock()
 	if err != nil {
 		return nil, err
 	}
-	tmpName, err := k.writeTemp(priv)
+	defer unlock()
+
+	onDisk, _, err := k.Load()
 	if err != nil {
 		return nil, err
 	}
-	defer os.Remove(tmpName) //nolint:errcheck // gone already if it was renamed
-	if err := publishNew(tmpName, k.CandidatePath()); err != nil {
-		if !errors.Is(err, os.ErrExist) {
-			return nil, fmt.Errorf("install candidate key file: %w", err)
-		}
-		existing, found, err := k.LoadCandidate()
-		if err != nil {
+	if !sameKey(onDisk, current) {
+		return nil, ErrKeyChanged
+	}
+	_, found, err := k.LoadCandidate()
+	if err != nil && !errors.Is(err, ErrDamagedCandidate) {
+		return nil, err
+	}
+	if !found {
+		if err := k.publishCandidate(err != nil); err != nil {
 			return nil, err
 		}
-		if !found {
-			return nil, errors.New("candidate key file disappeared while it was being read")
-		}
-		return existing, nil
 	}
-	if err := k.syncDir(); err != nil {
+	if err := k.syncDirs(); err != nil {
 		return nil, err
 	}
-	// Without hard links another process may have published its own key over this one. Use what the
-	// file holds, so that the key offered to the gateway is one that is saved.
-	if saved, found, err := k.LoadCandidate(); err == nil && found {
-		return saved, nil
+	// Only a key that can be read back may be offered.
+	saved, found, err := k.LoadCandidate()
+	if err != nil {
+		return nil, err
 	}
-	return priv, nil
+	if !found {
+		return nil, errors.New("the candidate key file disappeared")
+	}
+	return saved, nil
 }
 
 // link is a variable so that a test can stand in for a file system without hard links.
 var link = os.Link
 
-// publishNew gives the finished file tmp the name path, failing with os.ErrExist if that is taken.
-func publishNew(tmp, path string) error {
-	err := link(tmp, path)
-	if !errors.Is(err, unix.EPERM) && !errors.Is(err, unix.ENOTSUP) && !errors.Is(err, unix.EOPNOTSUPP) && !errors.Is(err, unix.ENOSYS) {
+// publishCandidate makes a new key and gives its finished file the candidate's name. The caller holds
+// the lock and has found no candidate, or one to replace.
+func (k *KeyStore) publishCandidate(replace bool) error {
+	priv, err := GenerateKey()
+	if err != nil {
 		return err
 	}
-	// No hard links on this file system. A rename still never shows half a file, but it cannot fail
-	// on an existing name, so two processes starting together may each publish one. CreateCandidate reads
-	// the file back, and PromoteCandidate installs the key the gateway accepted, not whatever the file
-	// holds.
-	if _, err := os.Lstat(path); err == nil {
-		return os.ErrExist
-	} else if !errors.Is(err, os.ErrNotExist) {
+	tmp, err := k.writeTemp(priv)
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	defer os.Remove(tmp) //nolint:errcheck // gone already if it was renamed
+	if !replace {
+		// A link cannot replace an existing file, even if something changed it without the lock.
+		switch err := link(tmp, k.CandidatePath()); {
+		case err == nil, errors.Is(err, os.ErrExist):
+			return nil
+		case !errors.Is(err, unix.EPERM) && !errors.Is(err, unix.ENOTSUP) && !errors.Is(err, unix.EOPNOTSUPP) && !errors.Is(err, unix.ENOSYS):
+			return fmt.Errorf("install candidate key file: %w", err)
+		}
+		// No hard links on this file system: the lock alone keeps others out.
+	}
+	if err := os.Rename(tmp, k.CandidatePath()); err != nil {
+		return fmt.Errorf("install candidate key file: %w", err)
+	}
+	return nil
 }
 
-// ReplaceDamagedCandidate replaces a candidate that LoadCandidate found damaged. The file is moved
-// aside and judged again first, so that a good one that another process has just put in its place is
-// kept.
-func (k *KeyStore) ReplaceDamagedCandidate() (*mldsa65.PrivateKey, error) {
-	aside, err := os.CreateTemp(filepath.Dir(k.path), ".key-*.tmp")
+// InstallKey makes accepted, a key the gateway has confirmed or issued, the current key. previous is
+// the current key that it replaces, nil at registration. If the key file holds neither of the two,
+// another process has moved on to a later key, and that one is kept. An error means that accepted may
+// not be saved durably: the caller must keep it and try again.
+func (k *KeyStore) InstallKey(accepted, previous *mldsa65.PrivateKey) error {
+	unlock, err := k.lock()
 	if err != nil {
-		return nil, fmt.Errorf("replace candidate key file: %w", err)
+		return err
 	}
-	aside.Close()                 //nolint:errcheck
-	defer os.Remove(aside.Name()) //nolint:errcheck
-	switch err := os.Rename(k.CandidatePath(), aside.Name()); {
-	case err == nil:
-		if _, _, err := loadCandidateFile(aside.Name()); !errors.Is(err, ErrDamagedCandidate) {
-			if err := publishNew(aside.Name(), k.CandidatePath()); err != nil && !errors.Is(err, os.ErrExist) {
-				return nil, fmt.Errorf("put back candidate key file: %w", err)
+	defer unlock()
+
+	onDisk, _, err := k.Load()
+	if err != nil {
+		return err
+	}
+	candidate, _, candidateErr := k.LoadCandidate()
+	isCandidate := candidateErr == nil && candidate != nil && sameKey(candidate, accepted)
+	switch {
+	case sameKey(onDisk, accepted):
+		if isCandidate {
+			if err := os.Remove(k.CandidatePath()); err != nil {
+				return fmt.Errorf("remove candidate key file: %w", err)
 			}
 		}
-	case !errors.Is(err, os.ErrNotExist):
-		return nil, fmt.Errorf("replace candidate key file: %w", err)
-	}
-	return k.CreateCandidate()
-}
-
-// PromoteCandidate makes accepted, the candidate that the gateway confirmed, the current key. The
-// candidate file is renamed if it holds that key. If it does not, another process may have promoted
-// it already, which is fine when the current key file holds it; otherwise it is saved from memory,
-// because the gateway accepts no other key now.
-func (k *KeyStore) PromoteCandidate(accepted *mldsa65.PrivateKey) error {
-	if cand, found, err := k.LoadCandidate(); err == nil && found && sameKey(cand, accepted) {
-		err := os.Rename(k.CandidatePath(), k.path)
-		if err == nil {
-			return k.syncDir()
-		}
-		if !errors.Is(err, os.ErrNotExist) {
+	case !sameKey(onDisk, previous):
+		return nil
+	case isCandidate:
+		if err := os.Rename(k.CandidatePath(), k.path); err != nil {
 			return fmt.Errorf("promote candidate key file: %w", err)
 		}
+	default:
+		return k.Save(accepted)
 	}
-	if current, found, err := k.Load(); err == nil && found && sameKey(current, accepted) {
-		return nil
-	}
-	return k.Save(accepted)
+	return k.syncDirs()
 }
 
 // RemoveCandidate removes the candidate file if it still holds candidate.
 func (k *KeyStore) RemoveCandidate(candidate *mldsa65.PrivateKey) error {
-	cand, found, err := k.LoadCandidate()
-	if err != nil || !found || !sameKey(cand, candidate) {
+	unlock, err := k.lock()
+	if err != nil {
 		return err
 	}
-	if err := os.Remove(k.CandidatePath()); err != nil && !errors.Is(err, os.ErrNotExist) {
+	defer unlock()
+	onDisk, found, err := k.LoadCandidate()
+	if err != nil || !found || !sameKey(onDisk, candidate) {
+		return err
+	}
+	if err := os.Remove(k.CandidatePath()); err != nil {
 		return fmt.Errorf("remove candidate key file: %w", err)
 	}
-	return k.syncDir()
+	return k.syncDirs()
 }

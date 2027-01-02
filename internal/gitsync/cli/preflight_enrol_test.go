@@ -440,6 +440,7 @@ func TestKeyProbeVerdict(t *testing.T) {
 		{"writable", nil, "pass", "has room"},
 		{"no space", fmt.Errorf("write: %w", syscall.ENOSPC), "fail", "no free space"},
 		{"quota", fmt.Errorf("write: %w", syscall.EDQUOT), "fail", "no free space"},
+		{"no file locks", fmt.Errorf("create: %w", auth.ErrNoFileLocks), "fail", "file locks"},
 		{"read-only file system", fmt.Errorf("create: %w", syscall.EROFS), "fail", "read-only"},
 		{"permission", fmt.Errorf("create: %w", syscall.EACCES), "fail", "not writable"},
 	}
@@ -460,7 +461,11 @@ func TestKeyProbeVerdict(t *testing.T) {
 func candidateKey(t *testing.T) string {
 	t.Helper()
 	ks := auth.NewKeyStore(os.Getenv("KEY_FILE"))
-	if _, err := ks.CreateCandidate(); err != nil {
+	current, _, err := ks.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ks.CreateCandidate(current); err != nil {
 		t.Fatal(err)
 	}
 	return ks.CandidatePath()

@@ -17,6 +17,10 @@ import (
 // can tell the case apart without matching message text.
 var ErrUnsafeKeyPermissions = errors.New("key file has unsafe permissions")
 
+// ErrNoFileLocks is returned (wrapped) by EnsureWritable and ProbeWritable when the file system of the
+// key directory cannot lock files, which every change to the key files needs.
+var ErrNoFileLocks = errors.New("the file system does not support file locks (flock)")
+
 // errBadKeyContent marks a key file that was read but does not hold a key.
 var errBadKeyContent = errors.New("not an ML-DSA-65 private key")
 
@@ -87,7 +91,8 @@ func (k *KeyStore) EnsureWritable() error {
 
 // ProbeWritable is EnsureWritable without creating the key directory, which must already exist:
 // it writes and removes the same key-sized temporary file, so it also detects a device with no
-// room for the key. The operator preflight uses it, because that command may run as another user
+// room for the key, and tries a lock on it. It leaves no lock file behind, which could belong to the
+// wrong user. The operator preflight uses it, because that command may run as another user
 // than the connector and must not leave a directory the connector cannot use.
 func (k *KeyStore) ProbeWritable() error {
 	dir := filepath.Dir(k.path)
@@ -100,13 +105,20 @@ func (k *KeyStore) ProbeWritable() error {
 	// succeed on a device that is out of space where the subsequent write fails, and
 	// Save writes the whole key — so the probe should too.
 	_, writeErr := f.Write(make([]byte, mldsa65.PrivateKeySize))
+	lockErr := flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
 	closeErr := f.Close()
 	_ = os.Remove(name) // best-effort cleanup of the probe file
 	if err := errors.Join(writeErr, closeErr); err != nil {
 		return fmt.Errorf("key directory %s is not writable (fix the volume/mount permissions): %w", dir, err)
 	}
+	if lockErr != nil {
+		return fmt.Errorf("key directory %s: %w: %w", dir, ErrNoFileLocks, lockErr)
+	}
 	return nil
 }
+
+// flock is a variable so that a test can stand in for a file system without file locks.
+var flock = unix.Flock
 
 // Save writes the private key to disk with 0600 permissions, replacing any key there.
 // It creates parent directories as needed.
@@ -123,7 +135,7 @@ func (k *KeyStore) Save(priv *mldsa65.PrivateKey) error {
 	if err := os.Rename(tmpName, k.path); err != nil {
 		return fmt.Errorf("install key file: %w", err)
 	}
-	return k.syncDir()
+	return k.syncDirs()
 }
 
 // writeTemp writes priv to a new owner-only file in the key directory, flushed to the device, and
@@ -154,16 +166,35 @@ func (k *KeyStore) writeTemp(priv *mldsa65.PrivateKey) (name string, err error) 
 	return tmp.Name(), nil
 }
 
-// syncDir flushes the key directory, so that a file moved into place survives a power loss. A file
-// system that cannot flush a directory is not an error.
-func (k *KeyStore) syncDir() error {
-	d, err := os.Open(filepath.Dir(k.path))
+// fsyncDir flushes one directory; a variable so that a test can make it fail.
+var fsyncDir = func(dir string) error {
+	d, err := os.Open(dir)
 	if err != nil {
-		return fmt.Errorf("open key dir: %w", err)
+		return err
 	}
 	defer d.Close() //nolint:errcheck
-	if err := d.Sync(); err != nil && !errors.Is(err, unix.EINVAL) && !errors.Is(err, unix.ENOTSUP) {
+	return d.Sync()
+}
+
+// syncDirs flushes the key directory and the directories above it, so that a file moved into place
+// survives a power loss, also when the key directory itself is new. A file system that cannot flush a
+// directory is not an error, and neither is a parent this process may not open or write: it did not
+// create anything there.
+func (k *KeyStore) syncDirs() error {
+	dir, err := filepath.Abs(filepath.Dir(k.path))
+	if err != nil {
 		return fmt.Errorf("flush key dir: %w", err)
 	}
-	return nil
+	for d := dir; ; d = filepath.Dir(d) {
+		err := fsyncDir(d)
+		switch {
+		case err == nil, errors.Is(err, unix.EINVAL), errors.Is(err, unix.ENOTSUP):
+		case d != dir && (errors.Is(err, os.ErrPermission) || errors.Is(err, unix.EROFS)):
+		default:
+			return fmt.Errorf("flush key dir: %w", err)
+		}
+		if d == filepath.Dir(d) {
+			return nil
+		}
+	}
 }

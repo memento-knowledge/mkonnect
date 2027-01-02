@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	"github.com/coder/websocket"
 	"github.com/coder/websocket/wsjson"
 	"github.com/memento-knowledge/mkonnect/internal/auth"
@@ -85,9 +86,8 @@ type HandshakeInfo struct {
 type Handler interface {
 	// OnHandshake runs synchronously when the gateway accepts the HELLO (handshake_ok),
 	// before OnConnected and the read loop, so the connector can set state (for example a
-	// critical-patch gate) before any message is dispatched. When an older gateway issues the
-	// key at registration, it runs before that key is persisted, so a later key-save failure
-	// still aborts the connection even though OnHandshake already ran.
+	// critical-patch gate) before any message is dispatched. It runs before the
+	// key files are updated.
 	OnHandshake(info HandshakeInfo)
 
 	// OnConnected runs once after the handshake, before the heartbeat and read loop.
@@ -156,6 +156,10 @@ type Client struct {
 	writeMu  *writeLock
 	// login is how the next Connect presents its keys. Connect is never called concurrently.
 	login loginMode
+	// unsaved is a key the gateway knows this connector by, which could not be saved as the current
+	// key. It may exist nowhere else, so it is kept until it is saved. replaces is the key that it
+	// takes the place of.
+	unsaved, replaces *mldsa65.PrivateKey
 }
 
 // NewClient creates a gateway client that enrols with the given key store and dispatches
@@ -279,6 +283,13 @@ func (c *Client) Connect(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("read challenge: %w", err)
 	}
+	if keys.current == nil {
+		// Another process may have registered while this one was dialing. Its key logs in; the token
+		// must not be sent any more.
+		if current, found, err := c.keyStore.Load(); err == nil && found {
+			keys = keyPair{current: current}
+		}
+	}
 	if err := c.authenticate(handshakeCtx, conn, keys, challenge); err != nil {
 		stage := "reconnect"
 		if keys.current == nil {
@@ -286,6 +297,8 @@ func (c *Client) Connect(ctx context.Context) error {
 		}
 		return fmt.Errorf("%s: %w", stage, err)
 	}
+
+	defer c.keepSaving()()
 
 	// connCtx is a child of ctx so connection-lifetime goroutines (the heartbeat, and any the
 	// Handler starts in OnConnected) cannot outlive this Connect call.

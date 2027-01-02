@@ -8,6 +8,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 )
@@ -52,8 +53,13 @@ func wantFiles(t *testing.T, ks *KeyStore, current, candidate *mldsa65.PrivateKe
 		}
 	}
 	entries, _ := os.ReadDir(filepath.Dir(ks.path))
-	if len(entries) != count {
-		t.Errorf("the key directory holds %d files, want %d: %v", len(entries), count, entries)
+	for _, e := range entries {
+		if e.Name() != filepath.Base(ks.path)+".lock" {
+			count--
+		}
+	}
+	if count != 0 {
+		t.Errorf("unexpected files in the key directory: %v", entries)
 	}
 }
 
@@ -96,7 +102,7 @@ func TestCreateCandidateLeavesTheCurrentKeyAlone(t *testing.T) {
 	if err := ks.Save(current); err != nil {
 		t.Fatal(err)
 	}
-	cand, err := ks.CreateCandidate()
+	cand, err := ks.CreateCandidate(current)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -109,7 +115,7 @@ func TestCreateCandidateConcurrentlyYieldsOneKey(t *testing.T) {
 	keys, errs := make([]*mldsa65.PrivateKey, n), make([]error, n)
 	var wg sync.WaitGroup
 	for i := range n {
-		wg.Go(func() { keys[i], errs[i] = ks.CreateCandidate() })
+		wg.Go(func() { keys[i], errs[i] = ks.CreateCandidate(nil) })
 	}
 	wg.Wait()
 	for i := range n {
@@ -121,49 +127,240 @@ func TestCreateCandidateConcurrentlyYieldsOneKey(t *testing.T) {
 }
 
 func TestCreateCandidateWithoutHardLinks(t *testing.T) {
-	old := link
-	defer func() { link = old }()
-	link = func(from, to string) error {
-		return &os.LinkError{Op: "link", Old: from, New: to, Err: syscall.EPERM}
-	}
+	noLinks(t)
 	ks := testStore(t)
-	first, err := ks.CreateCandidate()
+	first, err := ks.CreateCandidate(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := ks.CreateCandidate()
+	second, err := ks.CreateCandidate(nil)
 	if err != nil || !sameKey(first, second) {
 		t.Fatalf("the second creator did not get the first one's key: %v", err)
 	}
 	wantFiles(t, ks, nil, first)
 }
 
-// Two processes can both publish when there are no hard links. Whichever key the gateway accepts must
-// still become the current key.
-func TestCreateCandidateConcurrentlyWithoutHardLinks(t *testing.T) {
+// noLinks stands in for a file system without hard links.
+func noLinks(t *testing.T) {
 	old := link
-	defer func() { link = old }()
+	t.Cleanup(func() { link = old })
 	link = func(from, to string) error {
 		return &os.LinkError{Op: "link", Old: from, New: to, Err: syscall.EPERM}
 	}
+}
+
+// Without hard links, too, every creator must get the one key that is on disk.
+func TestCreateCandidateConcurrentlyWithoutHardLinks(t *testing.T) {
+	noLinks(t)
 	for range 20 {
 		ks := testStore(t)
 		keys, errs := make([]*mldsa65.PrivateKey, 4), make([]error, 4)
 		var wg sync.WaitGroup
 		for i := range keys {
-			wg.Go(func() { keys[i], errs[i] = ks.CreateCandidate() })
+			wg.Go(func() { keys[i], errs[i] = ks.CreateCandidate(nil) })
 		}
 		wg.Wait()
-		if err := errors.Join(errs...); err != nil {
+		for i := range keys {
+			if errs[i] != nil || !sameKey(keys[i], keys[0]) {
+				t.Fatalf("creator %d got another key or an error: %v", i, errs[i])
+			}
+		}
+		wantFiles(t, ks, nil, keys[0])
+	}
+}
+
+// whileLocked starts op while another process holds the lock, lets that process change the files, and
+// returns op's result. op must act on the files as they are after the change.
+func whileLocked(t *testing.T, ks *KeyStore, op func() error, change func()) error {
+	t.Helper()
+	unlock, err := ks.lock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- op() }()
+	select {
+	case err := <-done:
+		t.Fatalf("the operation did not wait for the lock (%v)", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	change()
+	unlock()
+	return <-done
+}
+
+// put writes key to path, or removes the file for nil, as another process holding the lock would.
+func put(t *testing.T, path string, key *mldsa65.PrivateKey) {
+	t.Helper()
+	if key == nil {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 			t.Fatal(err)
 		}
-		if err := ks.PromoteCandidate(keys[0]); err != nil {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, packPrivateKey(key), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOperationsUseTheStateAfterTheyGetTheLock(t *testing.T) {
+	old, accepted, later := testKey(t), testKey(t), testKey(t)
+	t.Run("a candidate consumed and followed by another is not promoted", func(t *testing.T) {
+		ks := testStore(t)
+		put(t, ks.path, old)
+		put(t, ks.CandidatePath(), accepted)
+		err := whileLocked(t, ks, func() error { return ks.InstallKey(accepted, old) }, func() {
+			put(t, ks.path, accepted)
+			put(t, ks.CandidatePath(), later)
+		})
+		if err != nil {
 			t.Fatal(err)
 		}
-		if got, found, err := ks.Load(); err != nil || !found || !sameKey(got, keys[0]) {
-			t.Fatalf("the accepted key is not the current key: %v", err)
+		wantFiles(t, ks, accepted, later)
+	})
+	t.Run("a later current key is not replaced by an earlier one", func(t *testing.T) {
+		ks := testStore(t)
+		put(t, ks.path, old)
+		put(t, ks.CandidatePath(), accepted)
+		err := whileLocked(t, ks, func() error { return ks.InstallKey(accepted, old) }, func() {
+			put(t, ks.path, later)
+			put(t, ks.CandidatePath(), nil)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantFiles(t, ks, later, nil)
+	})
+	t.Run("another candidate is not removed", func(t *testing.T) {
+		ks := testStore(t)
+		put(t, ks.CandidatePath(), old)
+		err := whileLocked(t, ks, func() error { return ks.RemoveCandidate(old) }, func() { put(t, ks.CandidatePath(), later) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantFiles(t, ks, nil, later)
+	})
+	t.Run("a damaged candidate that was repaired is kept", func(t *testing.T) {
+		ks := testStore(t)
+		put(t, ks.path, old)
+		if err := os.WriteFile(ks.CandidatePath(), []byte("half"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var got *mldsa65.PrivateKey
+		err := whileLocked(t, ks, func() (err error) { got, err = ks.CreateCandidate(old); return err }, func() { put(t, ks.CandidatePath(), later) })
+		if err != nil || !sameKey(got, later) {
+			t.Fatalf("got another key or an error: %v", err)
+		}
+		wantFiles(t, ks, old, later)
+	})
+	t.Run("no candidate is made for a registration that another process finished", func(t *testing.T) {
+		ks := testStore(t)
+		err := whileLocked(t, ks, func() error { _, err := ks.CreateCandidate(nil); return err }, func() { put(t, ks.path, accepted) })
+		if !errors.Is(err, ErrKeyChanged) {
+			t.Errorf("err = %v, want ErrKeyChanged", err)
+		}
+		wantFiles(t, ks, accepted, nil)
+	})
+}
+
+// Another process finishes its registration between the two reads: seeing neither key would send the
+// connector back to registering.
+func TestLoadKeysSeesAKeyPromotedBetweenItsReads(t *testing.T) {
+	ks := testStore(t)
+	key, err := ks.CreateCandidate(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := afterCurrentRead
+	defer func() { afterCurrentRead = old }()
+	afterCurrentRead = func() {
+		afterCurrentRead = func() {}
+		if err := ks.InstallKey(key, nil); err != nil {
+			t.Error(err)
 		}
 	}
+	keys, err := ks.LoadKeys()
+	if err != nil || !sameKey(keys.Current, key) || keys.Candidate != nil {
+		t.Errorf("LoadKeys missed the promoted key: %v", err)
+	}
+}
+
+// failSync makes flushing dir fail until the returned function is called.
+func failSync(t *testing.T, dir string) (restore func()) {
+	old := fsyncDir
+	restore = func() { fsyncDir = old }
+	t.Cleanup(restore)
+	fsyncDir = func(d string) error {
+		if d == dir {
+			return syscall.EIO
+		}
+		return old(d)
+	}
+	return restore
+}
+
+func TestCandidateIsReturnedOnlyOnceDurable(t *testing.T) {
+	for name, up := range map[string]int{"the key directory": 0, "its parent": 1} {
+		t.Run(name, func(t *testing.T) {
+			ks := testStore(t)
+			dir := filepath.Dir(ks.path)
+			if up == 1 {
+				dir = filepath.Dir(dir)
+			}
+			restore := failSync(t, dir)
+			for range 2 { // the second call finds the file that the first one could not flush
+				if _, err := ks.CreateCandidate(nil); !errors.Is(err, syscall.EIO) {
+					t.Fatalf("err = %v, want EIO", err)
+				}
+			}
+			if err := ks.ReadyToOffer(); !errors.Is(err, syscall.EIO) {
+				t.Errorf("ReadyToOffer = %v, want EIO", err)
+			}
+			restore()
+			if err := ks.ReadyToOffer(); err != nil {
+				t.Error(err)
+			}
+			if _, err := ks.CreateCandidate(nil); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
+func TestFileSystemWithoutLocksIsReportedBeforeAnythingIsWritten(t *testing.T) {
+	old := flock
+	defer func() { flock = old }()
+	flock = func(int, int) error { return syscall.ENOTSUP }
+	ks := testStore(t)
+	if err := ks.EnsureWritable(); !errors.Is(err, ErrNoFileLocks) {
+		t.Errorf("EnsureWritable = %v, want ErrNoFileLocks", err)
+	}
+	if _, err := ks.CreateCandidate(nil); err == nil {
+		t.Error("a candidate was made without a lock")
+	}
+	wantFiles(t, ks, nil, nil)
+}
+
+func TestInstallKeyReportsAnUnflushedKey(t *testing.T) {
+	ks := testStore(t)
+	key, err := ks.CreateCandidate(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restore := failSync(t, filepath.Dir(ks.path))
+	for range 2 {
+		if err := ks.InstallKey(key, nil); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("err = %v, want EIO", err)
+		}
+	}
+	restore()
+	if err := ks.InstallKey(key, nil); err != nil {
+		t.Fatal(err)
+	}
+	wantFiles(t, ks, key, nil)
 }
 
 func TestDamagedCandidateIsReplaced(t *testing.T) {
@@ -183,7 +380,7 @@ func TestDamagedCandidateIsReplaced(t *testing.T) {
 			if _, found, err := ks.LoadCandidate(); found || !errors.Is(err, ErrDamagedCandidate) {
 				t.Fatalf("LoadCandidate = %v, %v; want ErrDamagedCandidate", found, err)
 			}
-			cand, err := ks.ReplaceDamagedCandidate()
+			cand, err := ks.CreateCandidate(current)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -192,25 +389,11 @@ func TestDamagedCandidateIsReplaced(t *testing.T) {
 	}
 }
 
-// Another process may have replaced the damaged file already; its key must survive.
-func TestReplaceDamagedCandidateKeepsAGoodOne(t *testing.T) {
-	ks := testStore(t)
-	good, err := ks.CreateCandidate()
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := ks.ReplaceDamagedCandidate()
-	if err != nil || !sameKey(got, good) {
-		t.Fatalf("a good candidate was replaced: %v", err)
-	}
-	wantFiles(t, ks, nil, good)
-}
-
 // A candidate other users can read may be one the gateway already accepted, so it is refused but not
 // reported as damaged, which would have it replaced.
 func TestUnsafeCandidateIsNotDamaged(t *testing.T) {
 	ks := testStore(t)
-	if _, err := ks.CreateCandidate(); err != nil {
+	if _, err := ks.CreateCandidate(nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Chmod(ks.CandidatePath(), 0o640); err != nil {
@@ -221,43 +404,37 @@ func TestUnsafeCandidateIsNotDamaged(t *testing.T) {
 	}
 }
 
-func TestPromoteCandidate(t *testing.T) {
-	accepted, other := testKey(t), testKey(t)
+func TestInstallKey(t *testing.T) {
+	accepted, old, other := testKey(t), testKey(t), testKey(t)
 	for _, tt := range []struct {
-		name               string
-		current, candidate *mldsa65.PrivateKey
-		wantCandidate      *mldsa65.PrivateKey
+		name                         string
+		previous, current, candidate *mldsa65.PrivateKey // previous is what the caller logged in with
+		wantCurrent, wantCandidate   *mldsa65.PrivateKey
 	}{
-		{"rotation", other, accepted, nil},
-		{"registration", nil, accepted, nil},
-		{"already promoted by another process", accepted, nil, nil},
-		{"already promoted, and a later candidate exists", accepted, other, other},
-		{"the candidate file is gone", other, nil, nil},
-		{"the candidate file was replaced", nil, other, other},
+		{"rotation", old, old, accepted, accepted, nil},
+		{"registration", nil, nil, accepted, accepted, nil},
+		{"installed already", old, accepted, nil, accepted, nil},
+		{"installed already, and a later candidate exists", old, accepted, other, accepted, other},
+		{"installed already, and the candidate is left", old, accepted, accepted, accepted, nil},
+		{"the candidate file is gone", old, old, nil, accepted, nil},
+		{"the candidate file holds another key", nil, nil, other, accepted, other},
+		{"another process has a later key", old, other, nil, other, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ks := testStore(t)
-			if tt.candidate != nil { // Save creates the directory; use it for both files.
-				if err := NewKeyStore(ks.CandidatePath()).Save(tt.candidate); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if tt.current != nil {
-				if err := ks.Save(tt.current); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if err := ks.PromoteCandidate(accepted); err != nil {
+			put(t, ks.path, tt.current)
+			put(t, ks.CandidatePath(), tt.candidate)
+			if err := ks.InstallKey(accepted, tt.previous); err != nil {
 				t.Fatal(err)
 			}
-			wantFiles(t, ks, accepted, tt.wantCandidate)
+			wantFiles(t, ks, tt.wantCurrent, tt.wantCandidate)
 		})
 	}
 }
 
 func TestRemoveCandidateOnlyRemovesTheGivenKey(t *testing.T) {
 	ks := testStore(t)
-	cand, err := ks.CreateCandidate()
+	cand, err := ks.CreateCandidate(nil)
 	if err != nil {
 		t.Fatal(err)
 	}

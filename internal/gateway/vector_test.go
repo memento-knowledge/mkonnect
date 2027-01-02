@@ -77,7 +77,7 @@ func TestHelloVector(t *testing.T) {
 		}
 		return b
 	}
-	rotation, registration := marshal(keyPair{current, candidate}), marshal(keyPair{candidate: candidate})
+	rotation, registration := marshal(keyPair{current: current, candidate: candidate}), marshal(keyPair{candidate: candidate})
 
 	if *updateVector {
 		v.CurrentPublicKey, v.RotationHello, v.RegistrationHello = auth.PublicKey(current), rotation, registration

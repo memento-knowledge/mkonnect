@@ -844,15 +844,20 @@ support this yet: the gateway made that key and sent it. It is replaced as descr
 |---|---|
 | `KEY_FILE` (`/data/key` in the image) | The current private key. Mode `0600`. |
 | `KEY_FILE` with `.next` appended (`/data/key.next`) | A new private key that the gateway has not confirmed yet. Mode `0600`. It is there from the moment the connector makes it until a connect at which the gateway accepts it, which can take until the next natural reconnect, or until the gateway supports connector-made keys. |
+| `KEY_FILE` with `.lock` appended (`/data/key.lock`) | Empty. It keeps two connector processes on one volume, as during a rolling update, from changing the key files at the same time. |
 
-Do not delete either file. The gateway may have accepted the new key already, without the answer
+Do not delete these files. The gateway may have accepted the new key already, without the answer
 reaching the connector. The connector finishes by itself at its next connect, and then renames the
 file.
+
+If the log says that the gateway accepted the key but it could not be saved, repair the volume (free
+space, permissions, a read-only mount) before you restart the connector: until then the running
+process may hold the only copy. It tries again every 30 seconds, and the log says when the key is saved.
 
 **Replacement.** After you upgrade a connector whose key the gateway made, the gateway asks it to make
 its own. The connector saves the new key and offers
 it at its next reconnect; running requests are not interrupted, and you do not register again. The key
-directory must be writable, otherwise the connector logs a warning and keeps its current key.
+directory must be writable, on a file system that supports file locks (`flock`), otherwise the connector logs a warning and keeps its current key.
 
 **Protect the volume.** Whoever has the private key can connect as this connector. Encrypt the data
 volume, and limit who can read it, its snapshots and its backups, which hold a copy of the key.

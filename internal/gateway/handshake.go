@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
+	"time"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	"github.com/coder/websocket"
@@ -38,10 +40,29 @@ const (
 	loginModes                      // the number of modes
 )
 
-// keyPair is what the key store holds at the start of a connect. At least one is set.
+// keyPair is what a connect can present. At least one key is set.
 type keyPair struct {
 	current   *mldsa65.PrivateKey // the key the gateway knows; nil until registration is confirmed
 	candidate *mldsa65.PrivateKey // the key to offer; nil when there is none
+	// offer allows the candidate to be offered, which can make it the only key the gateway accepts.
+	// Without it, the candidate is only tried in a plain login, which changes nothing at the gateway.
+	offer bool
+	// cannotRegister is why a connector with a registration token must not use it now.
+	cannotRegister error
+}
+
+// mode returns the login mode to use when want is due: the files may have changed since it was chosen.
+func (k keyPair) mode(want loginMode) loginMode {
+	if k.candidate == nil {
+		return loginOffer // a plain login with the current key
+	}
+	if want == loginOffer && !k.offer {
+		want = loginCurrent
+	}
+	if want == loginCurrent && k.current == nil {
+		want = loginCandidate
+	}
+	return want
 }
 
 // rejectedError is a handshake_error answer.
@@ -58,66 +79,134 @@ func (e *rejectedError) Error() string {
 // last connect, and makes the first candidate for a connector that has yet to register. A candidate
 // that cannot be used never stops a connector that has a current key.
 func (c *Client) loadKeys() (keyPair, error) {
-	current, haveCurrent, err := c.keyStore.Load()
+	if c.unsaved != nil && !c.saveUnsaved() {
+		current, _, _ := c.keyStore.Load()
+		return keyPair{current: current, candidate: c.unsaved}, nil
+	}
+	for range 3 {
+		keys, err := c.readKeys()
+		if !errors.Is(err, auth.ErrKeyChanged) {
+			return keys, err
+		}
+		// Another process registered in the meantime: use its key.
+	}
+	return keyPair{}, fmt.Errorf("load key: %w", auth.ErrKeyChanged)
+}
+
+// saveUnsaved tries again to save the key that install could not.
+func (c *Client) saveUnsaved() bool {
+	if err := c.keyStore.InstallKey(c.unsaved, c.replaces); err != nil {
+		slog.Error("this connector's key is still not saved; a restart now could lose it", "err", err)
+		return false
+	}
+	slog.Info("this connector's key is saved now")
+	c.unsaved, c.replaces, c.login = nil, nil, loginOffer
+	return true
+}
+
+// saveRetryInterval is how often a connected client tries to save an unsaved key, so that a repaired
+// volume gets it without a reconnect. It is a var so that export_test.go can shorten it.
+var saveRetryInterval = 30 * time.Second
+
+// keepSaving tries to save an unsaved key until that works or the returned function is called, which
+// waits for a try in progress: the next Connect uses the same fields.
+func (c *Client) keepSaving() (stop func()) {
+	if c.unsaved == nil {
+		return func() {}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	interval := saveRetryInterval
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if c.saveUnsaved() {
+					return
+				}
+			}
+		}
+	})
+	return func() {
+		cancel()
+		wg.Wait()
+	}
+}
+
+func (c *Client) readKeys() (keyPair, error) {
+	files, err := c.keyStore.LoadKeys()
 	if err != nil {
 		return keyPair{}, fmt.Errorf("load key: %w", err)
 	}
-	candidate, haveCandidate, err := c.keyStore.LoadCandidate()
-	damaged := errors.Is(err, auth.ErrDamagedCandidate)
+	keys := keyPair{current: files.Current, candidate: files.Candidate}
+	damaged := errors.Is(files.CandidateErr, auth.ErrDamagedCandidate)
 
-	if haveCurrent {
-		switch {
-		case damaged:
-			slog.Warn("replacing a damaged candidate key; connecting with the current key", "path", c.keyStore.CandidatePath(), "err", err)
-			if _, err := c.keyStore.ReplaceDamagedCandidate(); err != nil {
-				slog.Warn("could not replace the damaged candidate key", "err", err)
+	if keys.candidate != nil {
+		err := c.keyStore.ReadyToOffer()
+		keys.offer = err == nil
+		if err != nil {
+			slog.Warn("the new key is not offered to the gateway, because it could not be saved as the current key", "err", err)
+			if keys.current == nil && c.cfg.RegistrationToken != "" {
+				// The gateway may know the key already, and a plain login with it needs no writing.
+				keys.cannotRegister = err
 			}
-		case err != nil:
-			slog.Warn("cannot use the candidate key; connecting with the current key", "path", c.keyStore.CandidatePath(), "err", err)
 		}
-		return keyPair{current: current, candidate: candidate}, nil
+	}
+	if keys.current != nil {
+		if damaged {
+			slog.Warn("replacing a damaged candidate key; connecting with the current key", "path", c.keyStore.CandidatePath(), "err", files.CandidateErr)
+			c.makeCandidate(keys.current)
+		} else if files.CandidateErr != nil {
+			slog.Warn("cannot use the candidate key; connecting with the current key", "path", c.keyStore.CandidatePath(), "err", files.CandidateErr)
+		}
+		return keys, nil
 	}
 
-	if err != nil && !damaged {
-		return keyPair{}, fmt.Errorf("load key: %w", err)
+	if files.CandidateErr != nil && !damaged {
+		return keyPair{}, fmt.Errorf("load key: %w", files.CandidateErr)
+	}
+	if keys.candidate != nil {
+		// Without a token, too: the gateway may have accepted this key without the answer reaching the
+		// connector.
+		return keys, nil
 	}
 	if c.cfg.RegistrationToken == "" {
-		if haveCandidate {
-			// The gateway may have accepted this key without the answer reaching the connector.
-			return keyPair{candidate: candidate}, nil
-		}
 		// Checked before dialing: the HELLO would carry nothing the gateway could accept, and a
 		// misconfigured connector would redial on every backoff cycle just to be told so.
 		return keyPair{}, errors.New("no saved key and REGISTRATION_TOKEN is not set — cannot register or reconnect")
 	}
 	// Pre-flight, before dialing: an older gateway consumes the one-time token and issues the
 	// private key itself, so if we can't persist it we would burn the token and every retry would
-	// then fail with "token already consumed". Verify the key directory is writable first and fail
-	// with a clear, actionable error instead.
+	// then fail with "token already consumed".
 	if err := c.keyStore.EnsureWritable(); err != nil {
 		return keyPair{}, fmt.Errorf("cannot register: %w", err)
 	}
-	if !haveCandidate {
-		create := c.keyStore.CreateCandidate
-		if damaged {
-			slog.Warn("replacing a damaged candidate key", "path", c.keyStore.CandidatePath(), "err", err)
-			create = c.keyStore.ReplaceDamagedCandidate
-		}
-		if candidate, err = create(); err != nil {
-			return keyPair{}, fmt.Errorf("cannot register: %w", err)
-		}
+	candidate, err := c.keyStore.CreateCandidate(nil)
+	if err != nil {
+		return keyPair{}, fmt.Errorf("cannot register: %w", err)
 	}
-	return keyPair{candidate: candidate}, nil
+	return keyPair{candidate: candidate, offer: true}, nil
+}
+
+// makeCandidate makes the key to offer at the next connect. Failing to is not fatal: the connector
+// keeps its current key.
+func (c *Client) makeCandidate(current *mldsa65.PrivateKey) {
+	switch _, err := c.keyStore.CreateCandidate(current); {
+	case err == nil:
+		slog.Info("made a new key; it is offered to the gateway at the next connect")
+	case !errors.Is(err, auth.ErrKeyChanged): // else another process has replaced the key already
+		slog.Warn("could not save a new key; continuing with the current key", "err", err)
+	}
 }
 
 // authenticate sends the HELLO for keys, reads the answer, and updates the key files and the login
 // mode of the next connect accordingly.
 func (c *Client) authenticate(ctx context.Context, conn *websocket.Conn, keys keyPair, challenge proto.Nonce) error {
-	if keys.candidate == nil || keys.current == nil && c.login == loginCurrent {
-		// Another process may have changed the files since the mode was chosen.
-		c.login = loginOffer
-	}
-	mode := c.login
+	mode := keys.mode(c.login)
 
 	hello := c.buildHello(keys, mode, challenge)
 	if err := c.writeMsg(ctx, conn, hello); err != nil {
@@ -128,10 +217,10 @@ func (c *Client) authenticate(ctx context.Context, conn *websocket.Conn, keys ke
 		var rejected *rejectedError
 		if errors.As(err, &rejected) && rejected.code == codeUnauthenticated && keys.candidate != nil {
 			c.login = (mode + 1) % loginModes
-			if keys.current == nil && c.login == loginCurrent {
-				c.login = loginCandidate
-			}
-			if keys.current == nil && c.cfg.RegistrationToken == "" {
+			switch {
+			case keys.cannotRegister != nil:
+				return fmt.Errorf("%w; cannot register: %w", err, keys.cannotRegister)
+			case keys.current == nil && c.cfg.RegistrationToken == "":
 				return fmt.Errorf("%w (an earlier registration was not confirmed; if this repeats, set a new REGISTRATION_TOKEN)", err)
 			}
 		}
@@ -174,18 +263,12 @@ func (c *Client) buildHello(keys keyPair, mode loginMode, challenge proto.Nonce)
 	return hello
 }
 
-// settleKeys updates the key files after an accepted handshake. Once the gateway has authenticated
-// the connector, a key file that cannot be written is logged and tried again at the next connect; the
-// exception is a key issued by the gateway, which exists nowhere else.
+// settleKeys updates the key files after an accepted handshake. The connection stands even if they
+// cannot be written: the gateway has authenticated the connector.
 func (c *Client) settleKeys(keys keyPair, mode loginMode, ok proto.HandshakeOkMsg) error {
-	accepted := keys.candidate != nil && (mode == loginCandidate || mode == loginOffer && ok.KeyAccepted)
 	switch {
-	case accepted:
-		if err := c.keyStore.PromoteCandidate(keys.candidate); err != nil {
-			slog.Error("the gateway accepted this connector's new key, but it could not be saved as the current key; trying again at the next connect", "err", err)
-			return nil
-		}
-		slog.Info("the gateway accepted this connector's own key")
+	case keys.candidate != nil && (mode == loginCandidate || mode == loginOffer && ok.KeyAccepted):
+		c.install(keys.candidate, keys.current)
 
 	case keys.current == nil:
 		// An older gateway, which makes the key itself.
@@ -196,22 +279,34 @@ func (c *Client) settleKeys(keys keyPair, mode loginMode, ok proto.HandshakeOkMs
 		if err != nil {
 			return fmt.Errorf("unmarshal private key: %w", err)
 		}
-		if err := c.keyStore.Save(priv); err != nil {
-			return fmt.Errorf("save private key: %w", err)
-		}
-		if err := c.keyStore.RemoveCandidate(keys.candidate); err != nil {
-			slog.Warn("could not remove the unused candidate key", "err", err)
+		if c.install(priv, nil) {
+			if err := c.keyStore.RemoveCandidate(keys.candidate); err != nil {
+				slog.Warn("could not remove the unused candidate key", "err", err)
+			}
 		}
 
-	case ok.RotateKey && keys.candidate == nil:
-		// Offered at the next connect, whenever that is: reconnecting now would interrupt requests.
-		if _, err := c.keyStore.CreateCandidate(); err != nil {
-			slog.Warn("the gateway asked for a new key, but it could not be saved; continuing with the current key", "err", err)
-			return nil
+	default:
+		// The gateway knows the connector by its current key, so no other key is waiting to be saved.
+		c.unsaved, c.replaces = nil, nil
+		if ok.RotateKey && keys.candidate == nil {
+			// Offered at the next connect, whenever that is: reconnecting now would interrupt requests.
+			c.makeCandidate(keys.current)
 		}
-		slog.Info("made a new key at the gateway's request; it is offered at the next connect")
 	}
 	return nil
+}
+
+// install saves key, which the gateway knows this connector by now, as the current key in place of
+// previous. If that fails, the client keeps the key and tries again until it is saved.
+func (c *Client) install(key, previous *mldsa65.PrivateKey) bool {
+	if err := c.keyStore.InstallKey(key, previous); err != nil {
+		slog.Error("the gateway accepted this connector's key, but it could not be saved as the current key; trying again, and a restart before that could lose it", "err", err)
+		c.unsaved, c.replaces, c.login = key, previous, loginCandidate
+		return false
+	}
+	c.unsaved, c.replaces = nil, nil
+	slog.Info("the gateway accepted this connector's key")
+	return true
 }
 
 // readHandshakeResult reads the gateway's answer to HELLO. A refusal is returned as a *rejectedError.

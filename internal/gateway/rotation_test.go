@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	"github.com/coder/websocket"
@@ -34,6 +36,9 @@ type fakeGateway struct {
 	dropAnswer  bool              // accept the next HELLO, then close without answering
 	refuse      int               // refuse this many HELLOs before looking at them
 	refuseCode  int               // the code of those refusals; 4001 when zero
+	onDial      func()            // runs before the challenge is sent
+	onHello     func()            // runs while a HELLO is being answered
+	hold        chan struct{}     // keep an accepted connection open until this is closed
 	hellos      []rotationHello   // every HELLO received
 	raw         []json.RawMessage // the same, as sent
 	srv         *httptest.Server
@@ -80,6 +85,11 @@ func (g *fakeGateway) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.CloseNow() //nolint:errcheck
 	ctx := r.Context()
+	g.mu.Lock()
+	if g.onDial != nil {
+		g.onDial()
+	}
+	g.mu.Unlock()
 	var challenge [32]byte
 	_, _ = rand.Read(challenge[:])
 	if err := writeGatewayChallenge(ctx, conn, challenge); err != nil {
@@ -100,8 +110,12 @@ func (g *fakeGateway) serve(w http.ResponseWriter, r *http.Request) {
 	g.hellos, g.raw = append(g.hellos, hello), append(g.raw, raw)
 
 	answer := g.judge(hello, challenge)
+	if g.onHello != nil {
+		g.onHello()
+	}
 	drop := g.dropAnswer
 	g.dropAnswer = false
+	hold := g.hold
 	g.mu.Unlock()
 	if drop {
 		return
@@ -111,6 +125,9 @@ func (g *fakeGateway) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if answer["type"] == "handshake_ok" {
+		if hold != nil {
+			<-hold
+		}
 		_ = wsjson.Write(ctx, conn, map[string]string{"type": "going_away"})
 	}
 	_, _, _ = conn.Read(ctx)
@@ -271,7 +288,12 @@ func enrolled(t *testing.T) (*fakeGateway, *connector) {
 
 func (c *connector) makeCandidate() {
 	c.t.Helper()
-	if _, err := auth.NewKeyStore(c.path).CreateCandidate(); err != nil {
+	ks := auth.NewKeyStore(c.path)
+	current, _, err := ks.Load()
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	if _, err := ks.CreateCandidate(current); err != nil {
 		c.t.Fatal(err)
 	}
 }
@@ -435,7 +457,160 @@ func TestCurrentKeyGoneBetweenLogins(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.mustFail("4001")
-	g.wantShapes("login+new+rotation", "new")
+	g.wantShapes("login+new+rotation", "login")
+}
+
+// breakVolume makes the key directory unusable, for any user, until the returned function is called.
+func breakVolume(t *testing.T, dir string) (repair func()) {
+	t.Helper()
+	if err := os.Rename(dir, dir+".away"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if err := errors.Join(os.Remove(dir), os.Rename(dir+".away", dir)); err != nil {
+			t.Error(err)
+		}
+	}
+}
+
+// The gateway accepts a key whose file is gone, and it cannot be saved either. The client has the only
+// copy, and must log in with it and save it as soon as it can.
+func TestAcceptedKeyIsKeptUntilItIsSaved(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		old  bool // an older gateway, which issues the key
+	}{{"own key", false}, {"issued key", true}} {
+		t.Run(tt.name, func(t *testing.T) {
+			g := newFakeGateway(t)
+			g.token, g.old = "tok", tt.old
+			dir := filepath.Join(t.TempDir(), "keys")
+			c := newConnector(t, g, filepath.Join(dir, "key"), "tok")
+			var repair func()
+			g.onHello = func() {
+				if err := os.Remove(c.path + ".next"); err != nil {
+					t.Error(err)
+				}
+				repair = breakVolume(t, dir)
+			}
+			c.mustConnect()
+			g.onHello = nil
+			c.mustConnect() // still broken
+			repair()
+			c.mustConnect()
+			c.wantSettled()
+			g.wantShapes("token+new", "login", "login")
+		})
+	}
+}
+
+// A repaired volume gets the key while the connection stands: the operator cannot cause a reconnect
+// without the restart that would lose it.
+func TestUnsavedKeyIsSavedWithoutAReconnect(t *testing.T) {
+	defer gateway.SetSaveRetryIntervalForTest(10 * time.Millisecond)()
+	g := newFakeGateway(t)
+	g.token, g.old, g.hold = "tok", true, make(chan struct{})
+	dir := filepath.Join(t.TempDir(), "keys")
+	c := newConnector(t, g, filepath.Join(dir, "key"), "tok")
+	repairs := make(chan func(), 1)
+	g.onHello = func() { repairs <- breakVolume(t, dir) }
+	done := make(chan error, 1)
+	go func() { done <- c.connect() }()
+	repair := <-repairs
+	time.Sleep(50 * time.Millisecond) // some tries fail first
+	repair()
+	for deadline := time.Now().Add(5 * time.Second); publicKeyIn(t, c.path) == nil; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the key was not saved while the connection stood")
+		}
+	}
+	close(g.hold)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(publicKeyIn(t, c.path), g.stored) {
+		t.Error("KEY_FILE does not hold the key the gateway stores")
+	}
+}
+
+// The same for a replacement, when the gateway accepts the new key only.
+func TestAcceptedReplacementIsKeptUntilItIsSaved(t *testing.T) {
+	g := newFakeGateway(t)
+	dir := filepath.Join(t.TempDir(), "keys")
+	c := newConnector(t, g, filepath.Join(dir, "key"), "")
+	priv := genPrivKey(t)
+	if err := auth.NewKeyStore(c.path).Save(priv); err != nil {
+		t.Fatal(err)
+	}
+	g.stored, g.gatewayMade = auth.PublicKey(priv), true
+	c.makeCandidate()
+	var repair func()
+	g.onHello = func() {
+		if err := os.Remove(c.path + ".next"); err != nil {
+			t.Error(err)
+		}
+		repair = breakVolume(t, dir)
+	}
+	c.mustConnect()
+	g.onHello = nil
+	repair()
+	c.mustConnect()
+	c.wantSettled()
+	g.wantShapes("login+new+rotation", "login")
+}
+
+// Another process registers while this one is dialing: its key is used and the token is not sent.
+func TestTokenIsNotSentOnceAnotherProcessRegistered(t *testing.T) {
+	g := newFakeGateway(t)
+	g.token = "tok"
+	c := newConnector(t, g, filepath.Join(t.TempDir(), "key"), "tok")
+	priv := genPrivKey(t)
+	g.onDial = func() {
+		if err := auth.NewKeyStore(c.path).Save(priv); err != nil {
+			t.Error(err)
+		}
+		g.stored = auth.PublicKey(priv)
+	}
+	c.mustConnect()
+	g.wantShapes("login")
+	if g.token == "" {
+		t.Error("the token was spent")
+	}
+}
+
+// The gateway accepted the registration, the answer was lost, and the volume is read-only now. The
+// token must not be used, because a key could not be saved, but the accepted key logs in.
+func TestAcceptedRegistrationLogsInFromAReadOnlyVolume(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("file permissions are not enforced for root")
+	}
+	g := newFakeGateway(t)
+	g.token, g.dropAnswer = "tok", true
+	c := newConnector(t, g, filepath.Join(t.TempDir(), "key"), "tok")
+	c.mustFail("registration")
+	dir := filepath.Dir(c.path)
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(dir, 0o700) //nolint:errcheck
+	c = newConnector(t, g, c.path, "tok")
+	c.mustConnect()
+	c.mustConnect()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	c.mustConnect()
+	c.wantSettled()
+	g.wantShapes("token+new", "login", "login", "login")
+
+	// A key the gateway does not know is refused, and the error names the volume.
+	if err := errors.Join(os.Rename(c.path, c.path+".next"), os.Chmod(dir, 0o500)); err != nil {
+		t.Fatal(err)
+	}
+	g.stored = nil
+	c.mustFail("not writable")
 }
 
 func TestRefusedLoginsTakeTurns(t *testing.T) {
@@ -531,13 +706,13 @@ func TestUnwritableKeyDirectoryDoesNotStopTheConnector(t *testing.T) {
 	g.wantShapes("login", "login")
 }
 
-// The gateway accepts the candidate, but the rename fails: the connection stands, and the next
-// connect repairs the files.
-func TestPromotionFailureIsRetried(t *testing.T) {
+// A new key that could not become the current key is not offered: once the gateway accepts it, an older
+// version on the same volume, which reads only KEY_FILE, would be refused.
+func TestCandidateIsNotOfferedFromAnUnwritableDirectory(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("file permissions are not enforced for root")
 	}
-	_, c := enrolled(t)
+	g, c := enrolled(t)
 	c.makeCandidate()
 	dir := filepath.Dir(c.path)
 	if err := os.Chmod(dir, 0o500); err != nil {
@@ -549,6 +724,7 @@ func TestPromotionFailureIsRetried(t *testing.T) {
 	}
 	c.mustConnect()
 	c.wantSettled()
+	g.wantShapes("login", "login+new+rotation")
 }
 
 // Two processes share one volume during a rolling update and take turns at every step.
