@@ -31,6 +31,7 @@ type fakeGateway struct {
 	gatewayMade bool              // the gateway made the stored key: ask for a new one
 	dropAnswer  bool              // accept the next HELLO, then close without answering
 	refuse      int               // refuse this many HELLOs before looking at them
+	refuseCode  int               // the code of those refusals; 4001 when zero
 	hellos      []rotationHello   // every HELLO received
 	raw         []json.RawMessage // the same, as sent
 	srv         *httptest.Server
@@ -123,6 +124,9 @@ func (g *fakeGateway) judge(h rotationHello, challenge [32]byte) map[string]any 
 	ok := map[string]any{"type": "handshake_ok"}
 	if g.refuse > 0 {
 		g.refuse--
+		if g.refuseCode != 0 {
+			refused["code"] = g.refuseCode
+		}
 		return refused
 	}
 	id := []byte(h.ConnectorID)
@@ -397,6 +401,17 @@ func TestDroppedConnectionKeepsTheLoginMode(t *testing.T) {
 	c.mustFail("4001")
 	c.mustConnect()
 	g.wantShapes("login+new+rotation", "login+new+rotation", "login")
+}
+
+// A refusal for another reason says nothing about the keys.
+func TestOtherRefusalKeepsTheLoginMode(t *testing.T) {
+	g, c := enrolled(t)
+	c.makeCandidate()
+	g.refuse, g.refuseCode = 1, 4003
+	c.mustFail("4003")
+	c.mustConnect()
+	c.wantSettled()
+	g.wantShapes("login+new+rotation", "login+new+rotation")
 }
 
 func TestDamagedCandidateDoesNotStopTheConnector(t *testing.T) {
