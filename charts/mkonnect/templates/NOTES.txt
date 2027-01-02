@@ -22,8 +22,8 @@ with config.registrationTokenSecret.name (an existing Secret) or
 helm upgrade ... --set-file config.registrationToken=<file>
 {{- end }}
 
-The connector makes its own ML-DSA-65 key and keeps it in the PVC at {{ .Values.config.keyFile }}. The private
-key is never sent to Memento. Encrypt the volume, and limit who can read it, its snapshots and its backups.
+The connector makes its own ML-DSA-65 key and keeps it in the PVC at {{ .Values.config.keyFile }}. If it still has
+one that the gateway issued at an earlier registration, it replaces that by itself. Encrypt the volume, and limit who can read it, its snapshots and its backups.
 {{ if include "mkonnect.gitsync.enabled" . }}{{ $gs := include "mkonnect.gitsync.values" . | fromYaml }}{{ $name := include "mkonnect.gitsync.fullname" . }}
 git-sync is enabled as deployment {{ $name }}. It is a separate connector
 with its own connector ID, volume ({{ $name }}-data) and registration token.

@@ -92,6 +92,11 @@ func (k *KeyStore) CreateCandidate() (*mldsa65.PrivateKey, error) {
 	if err := k.syncDir(); err != nil {
 		return nil, err
 	}
+	// Without hard links another process may have published its own key over this one. Use what the
+	// file holds, so that the key offered to the gateway is one that is saved.
+	if saved, found, err := k.LoadCandidate(); err == nil && found {
+		return saved, nil
+	}
 	return priv, nil
 }
 
@@ -105,8 +110,9 @@ func publishNew(tmp, path string) error {
 		return err
 	}
 	// No hard links on this file system. A rename still never shows half a file, but it cannot fail
-	// on an existing name, so two processes starting together may each publish one. PromoteCandidate
-	// copes with that: it installs the key the gateway accepted, not whatever the file holds.
+	// on an existing name, so two processes starting together may each publish one. CreateCandidate reads
+	// the file back, and PromoteCandidate installs the key the gateway accepted, not whatever the file
+	// holds.
 	if _, err := os.Lstat(path); err == nil {
 		return os.ErrExist
 	} else if !errors.Is(err, os.ErrNotExist) {

@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
@@ -23,7 +24,8 @@ import (
 // It verifies signatures with the literal context strings, not with mkonnect's helpers, and closes
 // each connection with going_away after an accepted handshake, so that Connect returns nil.
 type fakeGateway struct {
-	t *testing.T
+	t  *testing.T
+	mu sync.Mutex // held by serve while it uses the fields below; see connector.connect
 
 	old         bool              // an older gateway: ignores the new fields and makes the key itself
 	stored      []byte            // the connector's public key, packed
@@ -94,11 +96,14 @@ func (g *fakeGateway) serve(w http.ResponseWriter, r *http.Request) {
 		g.t.Errorf("hello: %v", err)
 		return
 	}
+	g.mu.Lock()
 	g.hellos, g.raw = append(g.hellos, hello), append(g.raw, raw)
 
 	answer := g.judge(hello, challenge)
-	if g.dropAnswer {
-		g.dropAnswer = false
+	drop := g.dropAnswer
+	g.dropAnswer = false
+	g.mu.Unlock()
+	if drop {
 		return
 	}
 	if err := wsjson.Write(ctx, conn, answer); err != nil {
@@ -189,7 +194,19 @@ func newConnector(t *testing.T, g *fakeGateway, path, token string) *connector {
 	return &connector{t: t, g: g, path: path, client: gateway.NewClient(cfg, auth.NewKeyStore(path), noopHandler{})}
 }
 
-func (c *connector) connect() error { return c.client.Connect(context.Background()) }
+// connect runs one Connect. Taking the gateway's lock before and after it hands the gateway's fields
+// over to the server goroutine and back, so a test may use them freely between connects.
+func (c *connector) connect() error {
+	c.g.mu.Lock()
+	//lint:ignore SA2001 a hand-over, not a critical section
+	c.g.mu.Unlock()
+	defer func() {
+		c.g.mu.Lock()
+		//lint:ignore SA2001 as above
+		c.g.mu.Unlock()
+	}()
+	return c.client.Connect(context.Background())
+}
 
 func (c *connector) mustConnect() {
 	c.t.Helper()
@@ -371,6 +388,54 @@ func TestRolledBackGatewayAcceptsTheCandidateLogin(t *testing.T) {
 	c.mustConnect()
 	c.wantSettled()
 	g.wantShapes("login+new+rotation", "login+new+rotation", "login", "login")
+}
+
+// The same at registration: the gateway stored the key and spent the token, then was rolled back.
+func TestRolledBackGatewayAcceptsTheCandidateLoginAfterRegistration(t *testing.T) {
+	for _, token := range []string{"tok", ""} {
+		t.Run("token="+token, func(t *testing.T) {
+			g := newFakeGateway(t)
+			g.token, g.dropAnswer = "tok", true
+			c := newConnector(t, g, filepath.Join(t.TempDir(), "key"), "tok")
+			c.mustFail("registration")
+			g.old = true
+			c = newConnector(t, g, c.path, token)
+			c.mustFail("4001")
+			c.mustConnect()
+			c.wantSettled()
+			if last := g.hellos[len(g.hellos)-1].shape(); last != "login" {
+				t.Errorf("the last HELLO was %q, want a plain login", last)
+			}
+		})
+	}
+}
+
+// A connector about to log in with the candidate finds that another process has promoted it.
+func TestCandidatePromotedElsewhereBetweenLogins(t *testing.T) {
+	g, c := enrolled(t)
+	c.makeCandidate()
+	g.refuse = 2
+	c.mustFail("4001")
+	c.mustFail("4001")
+	if err := os.Rename(c.path+".next", c.path); err != nil {
+		t.Fatal(err)
+	}
+	g.stored, g.gatewayMade = publicKeyIn(t, c.path), false
+	c.mustConnect()
+	c.wantSettled()
+}
+
+// A connector about to log in with its current key finds only a candidate.
+func TestCurrentKeyGoneBetweenLogins(t *testing.T) {
+	g, c := enrolled(t)
+	c.makeCandidate()
+	g.refuse = 1
+	c.mustFail("4001")
+	if err := os.Remove(c.path); err != nil {
+		t.Fatal(err)
+	}
+	c.mustFail("4001")
+	g.wantShapes("login+new+rotation", "new")
 }
 
 func TestRefusedLoginsTakeTurns(t *testing.T) {

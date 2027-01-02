@@ -1759,7 +1759,7 @@ gitsync_image=$(kubectl get deployment mkonnect-gitsync --namespace "$NAMESPACE"
 kubectl --namespace "${NAMESPACE:?set NAMESPACE}" scale deployment/mkonnect-gitsync --replicas=0
 kubectl --namespace "${NAMESPACE:?set NAMESPACE}" run gitsync-fixperms --rm -i --restart=Never \
   --image="$gitsync_image" \
-  --overrides='{"spec":{"securityContext":{"runAsUser":65532,"runAsGroup":65532},"containers":[{"name":"gitsync-fixperms","image":"'"$gitsync_image"'","command":["sh","-c","ls -ln /data/gitsync-key && chmod 600 /data/gitsync-key && ls -ln /data/gitsync-key"],"volumeMounts":[{"name":"data","mountPath":"/data"}]}],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"mkonnect-gitsync-data"}}]}}'
+  --overrides='{"spec":{"securityContext":{"runAsUser":65532,"runAsGroup":65532},"containers":[{"name":"gitsync-fixperms","image":"'"$gitsync_image"'","command":["sh","-c","ls -ln /data/gitsync-key* && chmod 600 /data/gitsync-key* && ls -ln /data/gitsync-key*"],"volumeMounts":[{"name":"data","mountPath":"/data"}]}],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"mkonnect-gitsync-data"}}]}}'
 kubectl --namespace "${NAMESPACE:?set NAMESPACE}" scale deployment/mkonnect-gitsync --replicas=1
 ```
 

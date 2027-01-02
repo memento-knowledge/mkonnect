@@ -31,7 +31,7 @@ The connector is deliberately lightweight. A single instance needs:
   Tune these in [`charts/mkonnect/values.yaml`](../charts/mkonnect/values.yaml).
 - **A small persistent volume** for the connector's private key and local credential store (a
   Docker volume, or a `PersistentVolumeClaim`; the chart default is `1Gi`, though it uses far
-  less). The key is issued once at registration and reused on every reconnect; losing it means
+  less). The connector makes the key at registration and uses it on every reconnect; losing it means
   re-registering. The chart's volume is `ReadWriteOnce`, so it can be attached to one node at a time.
   If an updated pod can start on another node, set the chart value `strategy.type` to `Recreate`
   (`--set strategy.type=Recreate`), which stops the old pod before the new one starts; otherwise the
@@ -84,7 +84,7 @@ see [Taking the token from an existing Secret (GitOps)](#taking-the-token-from-a
 
 The registration token is a one-time secret. It is consumed on first startup; after that the
 connector authenticates with the private key it made for itself and the token is no longer needed.
-Memento never has the private key; see [The connector's key](setup.md#the-connectors-key).
+Memento gets only the public key; see [The connector's key](setup.md#the-connectors-key).
 
 `REGISTRATION_TOKEN_FILE` is an alternative to `REGISTRATION_TOKEN`: an absolute path to an
 owner-only file (group read allowed, no "other" access) that holds the token. When it is set, the
@@ -665,10 +665,11 @@ kubectl --namespace "${NAMESPACE:?set NAMESPACE}" wait --for=delete pod --timeou
   --selector app.kubernetes.io/name=mkonnect,app.kubernetes.io/instance=mkonnect
 kubectl --namespace "${NAMESPACE:?set NAMESPACE}" run mkonnect-fixperms --rm -i --restart=Never \
   --image="$SHELL_IMAGE" --pod-running-timeout=5m \
-  --overrides='{"spec":{"securityContext":{"runAsUser":65532,"runAsGroup":65532},"containers":[{"name":"mkonnect-fixperms","image":"'"$SHELL_IMAGE"'","command":["sh","-c","ls -ln /data/key && chmod 600 /data/key && ls -ln /data/key"],"volumeMounts":[{"name":"data","mountPath":"/data"}]}],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"mkonnect-data"}}]}}'
+  --overrides='{"spec":{"securityContext":{"runAsUser":65532,"runAsGroup":65532},"containers":[{"name":"mkonnect-fixperms","image":"'"$SHELL_IMAGE"'","command":["sh","-c","ls -ln /data/key* && chmod 600 /data/key* && ls -ln /data/key*"],"volumeMounts":[{"name":"data","mountPath":"/data"}]}],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"mkonnect-data"}}]}}'
 ```
 
-The first `ls` shows the current mode and the second confirms `-rw-------`. Then start the connector
+`/data/key*` also covers a new key that [waits for confirmation](setup.md#the-connectors-key)
+(`/data/key.next`), if there is one. The first `ls` shows the current mode and the second confirms `-rw-------`. Then start the connector
 again:
 
 ```bash

@@ -834,20 +834,23 @@ container (`docker restart mkonnect`) also works and is equivalent to a reload.
 ## The connector's key
 
 The connector identifies itself to Memento with an ML-DSA-65 key pair that it makes itself. Memento
-gets the public key. It never has the private key, and the private key is never sent over the
+gets the public key. It never has the private key of such a pair, and that key is never sent over the
 connection. The git-sync connector has a key of its own, which works in the same way.
+
+The exception is a connector that registered with an older version, or with a gateway that does not
+support this yet: the gateway made that key and sent it. It is replaced as described below.
 
 | File | Content |
 |---|---|
 | `KEY_FILE` (`/data/key` in the image) | The current private key. Mode `0600`. |
-| `KEY_FILE` with `.next` appended (`/data/key.next`) | A new private key that the gateway has not confirmed yet. Mode `0600`. It is there for a short time during the first registration, and while the key is being replaced. |
+| `KEY_FILE` with `.next` appended (`/data/key.next`) | A new private key that the gateway has not confirmed yet. Mode `0600`. It is there from the moment the connector makes it until a connect at which the gateway accepts it, which can take until the next natural reconnect, or until the gateway supports connector-made keys. |
 
 Do not delete either file. The gateway may have accepted the new key already, without the answer
 reaching the connector. The connector finishes by itself at its next connect, and then renames the
 file.
 
-**Replacement.** A connector that registered with an older version has a key that the gateway made.
-After you upgrade it, the gateway asks it to make its own. The connector saves the new key and offers
+**Replacement.** After you upgrade a connector whose key the gateway made, the gateway asks it to make
+its own. The connector saves the new key and offers
 it at its next reconnect; running requests are not interrupted, and you do not register again. The key
 directory must be writable, otherwise the connector logs a warning and keeps its current key.
 
@@ -862,8 +865,9 @@ start it.
 ### Going back to an older version
 
 An older version reads only `KEY_FILE`. Once a replacement is finished, that file holds the new key, so
-going back works. It fails only if the gateway accepted the new key, the answer was lost, and the older
-version started before the connector reconnected: `KEY_FILE.next` then holds the key that the gateway
+going back works. It fails only if the gateway accepted the new key but the connector could not finish,
+because the answer was lost or the file could not be renamed, and the older version started before the
+connector reconnected: `KEY_FILE.next` then holds the key that the gateway
 knows, and the older version is refused with `4001`. Install the newer version again. It repairs this by
 itself, without a new registration.
 

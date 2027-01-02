@@ -138,6 +138,34 @@ func TestCreateCandidateWithoutHardLinks(t *testing.T) {
 	wantFiles(t, ks, nil, first)
 }
 
+// Two processes can both publish when there are no hard links. Whichever key the gateway accepts must
+// still become the current key.
+func TestCreateCandidateConcurrentlyWithoutHardLinks(t *testing.T) {
+	old := link
+	defer func() { link = old }()
+	link = func(from, to string) error {
+		return &os.LinkError{Op: "link", Old: from, New: to, Err: syscall.EPERM}
+	}
+	for range 20 {
+		ks := testStore(t)
+		keys, errs := make([]*mldsa65.PrivateKey, 4), make([]error, 4)
+		var wg sync.WaitGroup
+		for i := range keys {
+			wg.Go(func() { keys[i], errs[i] = ks.CreateCandidate() })
+		}
+		wg.Wait()
+		if err := errors.Join(errs...); err != nil {
+			t.Fatal(err)
+		}
+		if err := ks.PromoteCandidate(keys[0]); err != nil {
+			t.Fatal(err)
+		}
+		if got, found, err := ks.Load(); err != nil || !found || !sameKey(got, keys[0]) {
+			t.Fatalf("the accepted key is not the current key: %v", err)
+		}
+	}
+}
+
 func TestDamagedCandidateIsReplaced(t *testing.T) {
 	corrupt := packPrivateKey(testKey(t))
 	corrupt[70] ^= 0xff // in the hash of the public key

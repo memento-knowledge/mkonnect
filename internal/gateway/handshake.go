@@ -27,7 +27,8 @@ const codeUnauthenticated = 4001
 // It starts with the full HELLO. When that is refused, the gateway may know only one of the two keys
 // and have no use for the offer (an older gateway that already stores the candidate refuses the
 // current key's signature), so the next connects try a plain login with each key, then the full
-// HELLO again.
+// HELLO again. A connector that only has a candidate, because its registration is not confirmed yet,
+// takes turns in the same way, without the login it has no key for.
 type loginMode int
 
 const (
@@ -112,8 +113,9 @@ func (c *Client) loadKeys() (keyPair, error) {
 // authenticate sends the HELLO for keys, reads the answer, and updates the key files and the login
 // mode of the next connect accordingly.
 func (c *Client) authenticate(ctx context.Context, conn *websocket.Conn, keys keyPair, challenge proto.Nonce) error {
-	if keys.current == nil || keys.candidate == nil {
-		c.login = loginOffer // there is nothing to choose between
+	if keys.candidate == nil || keys.current == nil && c.login == loginCurrent {
+		// Another process may have changed the files since the mode was chosen.
+		c.login = loginOffer
 	}
 	mode := c.login
 
@@ -125,9 +127,11 @@ func (c *Client) authenticate(ctx context.Context, conn *websocket.Conn, keys ke
 	if err != nil {
 		var rejected *rejectedError
 		if errors.As(err, &rejected) && rejected.code == codeUnauthenticated && keys.candidate != nil {
-			if keys.current != nil {
-				c.login = (mode + 1) % loginModes
-			} else if c.cfg.RegistrationToken == "" {
+			c.login = (mode + 1) % loginModes
+			if keys.current == nil && c.login == loginCurrent {
+				c.login = loginCandidate
+			}
+			if keys.current == nil && c.cfg.RegistrationToken == "" {
 				return fmt.Errorf("%w (an earlier registration was not confirmed; if this repeats, set a new REGISTRATION_TOKEN)", err)
 			}
 		}
@@ -143,7 +147,7 @@ func (c *Client) authenticate(ctx context.Context, conn *websocket.Conn, keys ke
 }
 
 // buildHello assembles the HELLO that presents keys in the given mode. The registration token is
-// included only while there is no current key, because the gateway picks its path by the token.
+// included only in an offer without a current key, because the gateway picks its path by the token.
 func (c *Client) buildHello(keys keyPair, mode loginMode, challenge proto.Nonce) proto.HelloMsg {
 	id := c.cfg.ConnectorID
 	hello := proto.HelloMsg{
@@ -153,10 +157,10 @@ func (c *Client) buildHello(keys keyPair, mode loginMode, challenge proto.Nonce)
 		ConnectorVersion: version.Version,
 	}
 	switch {
-	case keys.current == nil:
-		hello.RegistrationToken = c.cfg.RegistrationToken
 	case mode == loginCandidate:
 		hello.Signature = auth.Sign(keys.candidate, challenge, id)
+	case keys.current == nil:
+		hello.RegistrationToken = c.cfg.RegistrationToken
 	default:
 		hello.Signature = auth.Sign(keys.current, challenge, id)
 	}
