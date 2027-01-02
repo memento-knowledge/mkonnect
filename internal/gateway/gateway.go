@@ -24,7 +24,6 @@ import (
 	"github.com/coder/websocket/wsjson"
 	"github.com/memento-knowledge/mkonnect/internal/auth"
 	"github.com/memento-knowledge/mkonnect/internal/proto"
-	"github.com/memento-knowledge/mkonnect/internal/version"
 )
 
 // Config holds the enrollment inputs common to every connector kind.
@@ -36,8 +35,8 @@ type Config struct {
 	ConnectorID string
 	// ProtocolVersion is the opaque protocol version string announced in the HELLO.
 	ProtocolVersion string
-	// RegistrationToken is the one-time enrollment token, used only on first run to
-	// register; once a key is saved, reconnects sign the challenge instead.
+	// RegistrationToken is the one-time enrollment token, used only until the gateway has
+	// confirmed this connector's key; after that, reconnects sign the challenge instead.
 	RegistrationToken string
 	// ReadLimit caps a single inbound message in bytes. Zero selects defaultReadLimit.
 	// A connector kind that moves larger payloads can raise it.
@@ -87,9 +86,8 @@ type HandshakeInfo struct {
 type Handler interface {
 	// OnHandshake runs synchronously when the gateway accepts the HELLO (handshake_ok),
 	// before OnConnected and the read loop, so the connector can set state (for example a
-	// critical-patch gate) before any message is dispatched. On first-run registration it
-	// runs before the generated key is persisted, so a later key-save failure still aborts
-	// the connection even though OnHandshake already ran.
+	// critical-patch gate) before any message is dispatched. It runs after the
+	// key files are updated.
 	OnHandshake(info HandshakeInfo)
 
 	// OnConnected runs once after the handshake, before the heartbeat and read loop.
@@ -156,6 +154,12 @@ type Client struct {
 	keyStore *auth.KeyStore
 	handler  Handler
 	writeMu  *writeLock
+	// login is how the next Connect presents its keys. Connect is never called concurrently.
+	login loginMode
+	// unsaved is a key the gateway knows this connector by, which could not be saved as the current
+	// key. It may exist nowhere else, so it is kept until it is saved. replaces is the key that it
+	// takes the place of.
+	unsaved, replaces *mldsa65.PrivateKey
 }
 
 // NewClient creates a gateway client that enrols with the given key store and dispatches
@@ -204,6 +208,12 @@ func (c *Client) writeBinary(ctx context.Context, conn *websocket.Conn, b []byte
 // Run connects to the gateway and maintains the connection with exponential backoff.
 // It blocks until ctx is cancelled.
 func (c *Client) Run(ctx context.Context) {
+	defer func() {
+		if c.unsaved != nil {
+			c.saveUnsaved() // the last chance before the process ends
+		}
+	}()
+
 	backoff := time.Second
 	const maxBackoff = 60 * time.Second
 
@@ -250,26 +260,9 @@ func reconnectPause() time.Duration {
 // Connect dials the gateway, performs the handshake, starts the heartbeat, and runs the
 // message loop. It returns when the connection closes or ctx is cancelled.
 func (c *Client) Connect(ctx context.Context) error {
-	priv, found, err := c.keyStore.Load()
+	keys, err := c.loadKeys()
 	if err != nil {
-		return fmt.Errorf("load key: %w", err)
-	}
-	if !found {
-		if c.cfg.RegistrationToken == "" {
-			// Checked before dialing: without this, HelloMsg would carry neither a token nor a
-			// signature; the gateway would take the reconnect path and reject with "connector
-			// not registered" — a confusing error for what's actually a missing
-			// REGISTRATION_TOKEN, and one a misconfigured connector would redial the gateway
-			// for on every backoff cycle just to receive.
-			return fmt.Errorf("no saved key and REGISTRATION_TOKEN is not set — cannot register or reconnect")
-		}
-		// Pre-flight, before dialing: registration makes the gateway consume the one-time
-		// token and issue the private key, so if we can't persist it we would burn the
-		// token and every retry would then fail with "token already consumed". Verify the
-		// key directory is writable first and fail with a clear, actionable error instead.
-		if err := c.keyStore.EnsureWritable(); err != nil {
-			return fmt.Errorf("cannot register: %w", err)
-		}
+		return err
 	}
 
 	wsURL := strings.TrimRight(c.cfg.GatewayURL, "/")
@@ -291,23 +284,20 @@ func (c *Client) Connect(ctx context.Context) error {
 	handshakeCtx, cancelHandshake := context.WithTimeout(ctx, handshakeTimeout)
 	defer cancelHandshake()
 
-	// The gateway always sends the challenge first, before reading HELLO — for both
-	// first-run registration (which ignores it, using the registration token instead)
-	// and reconnect (which signs it).
+	// The gateway always sends the challenge first, before reading HELLO.
 	challenge, err := c.readChallenge(handshakeCtx, conn)
 	if err != nil {
 		return fmt.Errorf("read challenge: %w", err)
 	}
-
-	if !found {
-		if err := c.register(handshakeCtx, conn); err != nil {
-			return fmt.Errorf("registration: %w", err)
+	if err := c.authenticate(handshakeCtx, conn, keys, challenge); err != nil {
+		stage := "reconnect"
+		if keys.current == nil {
+			stage = "registration"
 		}
-	} else {
-		if err := c.reconnect(handshakeCtx, conn, priv, challenge); err != nil {
-			return fmt.Errorf("reconnect: %w", err)
-		}
+		return fmt.Errorf("%s: %w", stage, err)
 	}
+
+	defer c.keepSaving()()
 
 	// connCtx is a child of ctx so connection-lifetime goroutines (the heartbeat, and any the
 	// Handler starts in OnConnected) cannot outlive this Connect call.
@@ -377,84 +367,6 @@ func (c *Client) readChallenge(ctx context.Context, conn *websocket.Conn) (proto
 		return proto.Nonce{}, fmt.Errorf("unmarshal challenge: %w", err)
 	}
 	return challenge.Challenge, nil
-}
-
-// register performs the first-run flow: send HelloMsg with the registration token,
-// receive handshake_ok, and persist the private key the gateway generated for us.
-func (c *Client) register(ctx context.Context, conn *websocket.Conn) error {
-	hello := proto.HelloMsg{
-		Type:              "hello",
-		ConnectorID:       c.cfg.ConnectorID,
-		ProtocolVersion:   c.cfg.ProtocolVersion,
-		ConnectorVersion:  version.Version,
-		RegistrationToken: c.cfg.RegistrationToken,
-	}
-	if err := c.writeMsg(ctx, conn, hello); err != nil {
-		return fmt.Errorf("send hello: %w", err)
-	}
-	return c.readHandshakeResult(ctx, conn, true)
-}
-
-// reconnect performs the challenge-response flow for an already-registered connector,
-// signing the challenge the caller already read via readChallenge.
-func (c *Client) reconnect(ctx context.Context, conn *websocket.Conn, privKey *mldsa65.PrivateKey, challenge proto.Nonce) error {
-	sig := auth.Sign(privKey, challenge, c.cfg.ConnectorID)
-	hello := proto.HelloMsg{
-		Type:             "hello",
-		ConnectorID:      c.cfg.ConnectorID,
-		ProtocolVersion:  c.cfg.ProtocolVersion,
-		ConnectorVersion: version.Version,
-		Signature:        sig,
-	}
-	if err := c.writeMsg(ctx, conn, hello); err != nil {
-		return fmt.Errorf("send signed hello: %w", err)
-	}
-	return c.readHandshakeResult(ctx, conn, false)
-}
-
-// readHandshakeResult reads the gateway's response to HELLO — handshake_ok or
-// handshake_error — common to both registration and reconnect. savePrivateKey is true
-// only for registration, where the gateway includes a freshly generated private key.
-func (c *Client) readHandshakeResult(ctx context.Context, conn *websocket.Conn, savePrivateKey bool) error {
-	var raw json.RawMessage
-	if err := wsjson.Read(ctx, conn, &raw); err != nil {
-		return fmt.Errorf("read handshake response: %w", err)
-	}
-
-	var typed proto.TypedMessage
-	if err := json.Unmarshal(raw, &typed); err != nil {
-		return fmt.Errorf("parse message type: %w", err)
-	}
-
-	switch typed.Type {
-	case "handshake_ok":
-		var msg proto.HandshakeOkMsg
-		if err := json.Unmarshal(raw, &msg); err != nil {
-			return fmt.Errorf("parse handshake_ok: %w", err)
-		}
-		if msg.DeprecationNotice != "" {
-			slog.Warn("gateway reports this connector's protocol_version is deprecated", "notice", msg.DeprecationNotice)
-		}
-		c.handler.OnHandshake(HandshakeInfo{CriticalPatch: msg.CriticalPatch})
-		if savePrivateKey {
-			priv, err := auth.UnmarshalPrivateKey(msg.PrivateKey)
-			if err != nil {
-				return fmt.Errorf("unmarshal private key: %w", err)
-			}
-			if err := c.keyStore.Save(priv); err != nil {
-				return fmt.Errorf("save private key: %w", err)
-			}
-		}
-		return nil
-	case "handshake_error":
-		var msg proto.HandshakeErrorMsg
-		if err := json.Unmarshal(raw, &msg); err != nil {
-			return fmt.Errorf("parse handshake_error: %w", err)
-		}
-		return fmt.Errorf("gateway rejected handshake (%d): %s", msg.Code, msg.Reason)
-	default:
-		return fmt.Errorf("unexpected message type during handshake: %q", typed.Type)
-	}
 }
 
 // runLoop reads inbound gateway messages. It consumes the control messages (going_away),

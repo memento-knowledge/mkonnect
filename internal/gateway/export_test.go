@@ -19,3 +19,11 @@ func SetDialTimeoutForTest(d time.Duration) (restore func()) {
 	dialTimeout = d
 	return func() { dialTimeout = old }
 }
+
+// SetSaveRetryIntervalForTest overrides how often a connected client tries to save a key that the
+// gateway accepted and that could not be saved. Call the returned restore func to put it back.
+func SetSaveRetryIntervalForTest(d time.Duration) (restore func()) {
+	old := saveRetryInterval
+	saveRetryInterval = d
+	return func() { saveRetryInterval = old }
+}

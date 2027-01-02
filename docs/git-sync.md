@@ -159,6 +159,10 @@ Two behaviours follow from "mirror the branches and tags as they are":
   Unauthenticated pulls from a public registry are rate-limited by its provider: pull the image
   by digest from one place, or authenticate to the registry, rather than pulling it from many
   nodes at once.
+- **A data volume that supports file locks (`flock`) and flushing a directory to disk (`fsync`).**
+  Local disks and the usual block-storage classes do. The connector needs both to keep its signing
+  key safe. The
+  [preflight check](#check-the-host-before-the-first-start-preflight) tests this.
 - **CPU architecture `linux/amd64`.** The release workflow builds the git-sync image on an amd64
   runner with a single-platform `docker build` (see [`Dockerfile.gitsync`](../Dockerfile.gitsync)),
   as it does the API connector's image, which the [Installation guide](installation.md) describes
@@ -201,7 +205,7 @@ Two behaviours follow from "mirror the branches and tags as they are":
 | Release ID / chart version | `RELEASE_ID` / `CHART_VERSION`, both optional | **Not needed:** without one you get the newest release. Pin one only to stay on a specific release; for production, pin the image by digest (see [Check that the release has a git-sync image](#check-that-the-release-has-a-git-sync-image)). |
 
 The registration token is a one-time secret: it is consumed on first startup, after which the
-connector authenticates with the signing key it was issued. git-sync reads the token **from a
+connector authenticates with the signing key it made for itself. git-sync reads the token **from a
 file** (`REGISTRATION_TOKEN_FILE`), not from an environment variable, so it does not show up in
 `docker inspect` or in the pod specification. The file must be a regular file of at most 4 KiB that
 is not accessible by others and not writable by its group.
@@ -607,8 +611,8 @@ fix a problem, and exits non-zero if any check `FAIL`s. It never prints a creden
 | `tmpdir` | The temporary directory (`GIT_SYNC_TMP_DIR`, else `TMPDIR`) exists and the connector's user can create a directory and a file in it; the probe is removed. The check never creates the directory. If it does not exist yet but the connector could create it at startup, the check warns (and the origins are not checked until you create it and run preflight again); if the connector could not create it, for example under a read-only root file system, it fails: mount a writable volume there. |
 | `replica-host` | `GIT_SYNC_REPLICA_HOST` is set and well formed, judged by the same rules as at startup. Without a valid value the connector connects but rejects every configuration and never syncs. A value that is not valid is not echoed back. |
 | `connector-id` | `CONNECTOR_ID` is set; the connector does not start without it. Only its presence is checked, and its value is not printed: the gateway judges it at registration. |
-| `key-file` | The signing key is where the connector keeps it (`KEY_FILE`, else `~/.mkonnect/gitsync-key`, the same rule the connector uses). If a key file exists, the connector is already enrolled, and the file must be owner-only (the connector refuses any other mode, and so does preflight, which never changes it). If there is none yet, the key's directory must be writable with room for the key: preflight writes and removes a file of the key's size there, as the connector does before it registers, because registration spends the one-time token and cannot be repeated if the key cannot be saved. A directory that does not exist yet is a warning if the connector could create it, and a failure if it could not (a read-only root file system, for example); preflight never creates it. |
-| `registration-token` | A registration token is configured and usable, before the connector has enrolled: `REGISTRATION_TOKEN_FILE` names an absolute path to a regular, non-empty file of at most 4096 bytes whose mode allows no access to others and no write to its group (`0600`, `0640` or `0440`). A token in the `REGISTRATION_TOKEN` environment variable is accepted with a warning, because environment values show in `docker inspect` and in the pod specification. Preflight checks presence, readability and mode only: it never sends the token anywhere, never asks the platform whether it is valid, and never prints it or the path it came from. A connector that is already enrolled legitimately has no token, so that is a pass; a token still configured then is a warning, because it is no longer needed. A `REGISTRATION_TOKEN_FILE` that is set must be usable even when enrolled, since the connector refuses to start with an unusable one. |
+| `key-file` | The signing key is where the connector keeps it (`KEY_FILE`, else `~/.mkonnect/gitsync-key`, the same rule the connector uses). If a key file exists, the connector is already enrolled, and the file must be owner-only (the connector refuses any other mode, and so does preflight, which never changes it). If there is none yet, the key's directory must be writable with room for the key: preflight writes and removes a file of the key's size there, as the connector does before it registers, and checks that the file system supports file locks (`flock`) and flushing the directory to disk. A key that waits beside it (the same path with `.next` appended) and no key file means that a registration was started and the gateway has not confirmed it yet: the connector finishes it at its next start. An enrolled connector whose key directory is not writable gets a warning: it works, but it cannot replace its key when the gateway asks it to. A directory that does not exist yet is a warning if the connector could create it, and a failure if it could not (a read-only root file system, for example); preflight never creates it. |
+| `registration-token` | A registration token is configured and usable, before the connector has enrolled: `REGISTRATION_TOKEN_FILE` names an absolute path to a regular, non-empty file of at most 4096 bytes whose mode allows no access to others and no write to its group (`0600`, `0640` or `0440`). A token in the `REGISTRATION_TOKEN` environment variable is accepted with a warning, because environment values show in `docker inspect` and in the pod specification. Preflight checks presence, readability and mode only: it never sends the token anywhere, never asks the platform whether it is valid, and never prints it or the path it came from. While a registration is not confirmed yet, a missing token is only a warning, because the gateway may already know the key. A connector that is already enrolled legitimately has no token, so that is a pass; a token still configured then is a warning, because it is no longer needed. A `REGISTRATION_TOKEN_FILE` that is set must be usable even when enrolled, since the connector refuses to start with an unusable one. |
 | `gateway-url`, `gateway-dns`, `gateway-tls` | `GATEWAY_URL` is valid, its name resolves, and a TLS connection to the gateway succeeds with a trusted certificate. |
 | `replica-dns`, `replica-https` | The pinned replica host (`GIT_SYNC_REPLICA_HOST`) can be reached: its name resolves, and an unauthenticated HTTPS request to it is answered over a TLS connection that git trusts. The request is made by git, as the push is, with the same proxy settings and the same CA bundle (`GIT_SSL_CAINFO` replaces git's trust store, for the replica too). Like the origin check, any HTTP answer, including `401`, `403` and `404`, counts as reachable; `FAIL` means a connection, proxy or TLS problem. No credential of any kind is sent, and the push itself, which needs a token the platform issues once the connector is enrolled, is not tested. With an HTTPS proxy configured, the name is not looked up from here, because whether git uses the proxy for the host depends on `NO_PROXY`. |
 | `provider-config` | The provider configuration is one the connector accepts (the same rules as `connector config check`, except that preflight never changes the file; `config check` tightens a loose file mode to 0600, as the connector does at startup). A file whose mode is wider than the connector accepts (anything beyond owner access plus group read) is a failure: the connector tightens such a file to 0600 at startup where it can and refuses it where it cannot, and preflight cannot tell which without changing the file, which it never does. Run `chmod 600` on it (or let `connector config check` tighten it), then run preflight again.
@@ -1018,7 +1022,7 @@ changing.
   other providers carry on. The log says so as an error. If the file comes back, so does the provider.
   A token file that is merely unreadable or unusable does not do this (see above).
 - **Only the provider configuration is reloaded.** The replica host pin (`GIT_SYNC_REPLICA_HOST`),
-  the registration token file, the signing key file and every other setting are read once at
+  the registration token file, the path of the signing key and every other setting are read once at
   startup, and changing them needs a restart:
 
   ```bash
@@ -1331,7 +1335,8 @@ bare mirror, and one small file records what happened to each repository.
 
 | Path | Contents |
 |---|---|
-| `/data/gitsync-key` | The signing key issued at registration. |
+| `/data/gitsync-key` | The signing key. git-sync makes it itself and sends Memento only the public key. For the exception, see [The connector's key](setup.md#the-connectors-key). |
+| `/data/gitsync-key.next` | A new signing key that the gateway has not confirmed yet, during the first registration and while the key is being replaced. Do not delete it. An empty `/data/gitsync-key.lock` beside it coordinates processes that share the volume. See [The connector's key](setup.md#the-connectors-key), which also covers restoring a backup and going back to an older version. |
 | `/data/git-sync.json` | The provider configuration, unless it is mounted from a Secret. |
 | `/data/mirrors/<64 hex characters>.git` | The bare mirror of one repository. |
 | `/data/mirrors/run-state.json` | The [run state](#run-state). |
@@ -1758,7 +1763,7 @@ gitsync_image=$(kubectl get deployment mkonnect-gitsync --namespace "$NAMESPACE"
 kubectl --namespace "${NAMESPACE:?set NAMESPACE}" scale deployment/mkonnect-gitsync --replicas=0
 kubectl --namespace "${NAMESPACE:?set NAMESPACE}" run gitsync-fixperms --rm -i --restart=Never \
   --image="$gitsync_image" \
-  --overrides='{"spec":{"securityContext":{"runAsUser":65532,"runAsGroup":65532},"containers":[{"name":"gitsync-fixperms","image":"'"$gitsync_image"'","command":["sh","-c","ls -ln /data/gitsync-key && chmod 600 /data/gitsync-key && ls -ln /data/gitsync-key"],"volumeMounts":[{"name":"data","mountPath":"/data"}]}],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"mkonnect-gitsync-data"}}]}}'
+  --overrides='{"spec":{"securityContext":{"runAsUser":65532,"runAsGroup":65532},"containers":[{"name":"gitsync-fixperms","image":"'"$gitsync_image"'","command":["sh","-c","ls -ln /data/gitsync-key* && chmod 600 /data/gitsync-key* && ls -ln /data/gitsync-key*"],"volumeMounts":[{"name":"data","mountPath":"/data"}]}],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"mkonnect-gitsync-data"}}]}}'
 kubectl --namespace "${NAMESPACE:?set NAMESPACE}" scale deployment/mkonnect-gitsync --replicas=1
 ```
 

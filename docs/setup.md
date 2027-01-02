@@ -831,6 +831,51 @@ own — you must tell it to reload:
 Either way the connector then pushes a fresh status report to the portal. Restarting the Docker
 container (`docker restart mkonnect`) also works and is equivalent to a reload.
 
+## The connector's key
+
+The connector identifies itself to Memento with an ML-DSA-65 key pair that it makes itself. Memento
+gets the public key. It never has the private key of such a pair, and that key is never sent over the
+connection. The git-sync connector has a key of its own, which works in the same way.
+
+The exception is a connector that registered with an older version, or with a gateway that does not
+support this yet: the gateway made that key and sent it. It is replaced as described below.
+
+| File | Content |
+|---|---|
+| `KEY_FILE` (`/data/key` in the image) | The current private key. Mode `0600`. |
+| `KEY_FILE` with `.next` appended (`/data/key.next`) | A new private key that the gateway has not confirmed yet. Mode `0600`. It is there from the moment the connector makes it until a connect at which the gateway accepts it, which can take until the next natural reconnect, or until the gateway supports connector-made keys. |
+| `KEY_FILE` with `.lock` appended (`/data/key.lock`) | Empty. It keeps two connector processes on one volume, as during a rolling update, from changing the key files at the same time. |
+
+Do not delete these files. The gateway may have accepted the new key already, without the answer
+reaching the connector. The connector finishes by itself at its next connect, and then renames the
+file.
+
+If the log says that the gateway accepted the key but it could not be saved, repair the volume (free
+space, permissions, a read-only mount) before you restart the connector: until then the running
+process may hold the only copy. It tries again at least once a minute, and the log says when the key is saved.
+
+**Replacement.** After you upgrade a connector whose key the gateway made, the gateway asks it to make
+its own. The connector saves the new key and offers
+it at its next reconnect; running requests are not interrupted, and you do not register again. The key
+directory must be writable, on a file system that supports file locks (`flock`) and flushing a directory (`fsync`), otherwise the connector logs a warning and keeps its current key.
+
+**Protect the volume.** Whoever has the private key can connect as this connector. Encrypt the data
+volume, and limit who can read it, its snapshots and its backups, which hold a copy of the key.
+
+**Restoring a backup.** If the key was replaced after the backup was made, the gateway refuses the
+restored key, and the connector must be registered again with a new token from the portal: stop it,
+move the restored `KEY_FILE` (and `KEY_FILE.next`, if there is one) out of the way, set the token and
+start it.
+
+### Going back to an older version
+
+An older version reads only `KEY_FILE`. Once a replacement is finished, that file holds the new key, so
+going back works. It fails if the gateway accepted a new key, at the first registration or in a
+replacement, but the connector could not finish, because the answer was lost or the file could not be
+renamed, and the older version started before the connector reconnected: `KEY_FILE.next` then holds the
+key that the gateway knows, and the older version is refused with `4001`. Install the newer version again. It repairs this by
+itself, without a new registration.
+
 ## Verify a tool from the portal
 
 After configuring a tool, open **Integrations → On-Prem Connector** (or the tool's integration

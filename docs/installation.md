@@ -31,8 +31,10 @@ The connector is deliberately lightweight. A single instance needs:
   Tune these in [`charts/mkonnect/values.yaml`](../charts/mkonnect/values.yaml).
 - **A small persistent volume** for the connector's private key and local credential store (a
   Docker volume, or a `PersistentVolumeClaim`; the chart default is `1Gi`, though it uses far
-  less). The key is issued once at registration and reused on every reconnect; losing it means
-  re-registering. The chart's volume is `ReadWriteOnce`, so it can be attached to one node at a time.
+  less). The connector makes the key at registration and uses it on every reconnect; losing it means
+  re-registering. The volume must support file locks
+  (`flock`) and flushing a directory to disk (`fsync`), which local disks and the usual block-storage
+  classes do. The chart's volume is `ReadWriteOnce`, so it can be attached to one node at a time.
   If an updated pod can start on another node, set the chart value `strategy.type` to `Recreate`
   (`--set strategy.type=Recreate`), which stops the old pod before the new one starts; otherwise the
   update can wait forever for the volume. The connector is disconnected for that short time. The
@@ -83,7 +85,8 @@ see [Taking the token from an existing Secret (GitOps)](#taking-the-token-from-a
 | Release ID / chart version | `RELEASE_ID` (Docker) / `CHART_VERSION` (Helm), both optional | **Not needed:** without one, you get the newest release. Set one only to pin a release; see [Choosing a release](#choosing-a-release). |
 
 The registration token is a one-time secret. It is consumed on first startup; after that the
-connector authenticates with the private key it was issued and the token is no longer needed.
+connector authenticates with its private key and the token is no longer needed.
+Memento gets only the public key; see [The connector's key](setup.md#the-connectors-key).
 
 `REGISTRATION_TOKEN_FILE` is an alternative to `REGISTRATION_TOKEN`: an absolute path to an
 owner-only file (group read allowed, no "other" access) that holds the token. When it is set, the
@@ -226,7 +229,8 @@ additional `--add-host` flag on both `docker run` commands.
 
 The image is a distroless, non-root, statically linked binary. The `-v mkonnect-data:/data`
 volume is where the private key (`/data/key`) and the local credential store
-(`/data/credentials.json`) live, so both survive container restarts and upgrades.
+(`/data/credentials.json`) live, so both survive container restarts and upgrades. Encrypt the disk
+that holds the volume, and limit who can read it and its backups.
 
 Put unauthenticated `PLUGIN_<NAME>` entries in `mkonnect.env` as shown above; authenticated tools
 are configured after startup — see the [Setup guide](setup.md). This retained owner-only file keeps
@@ -594,6 +598,9 @@ helm upgrade mkonnect oci://public.ecr.aws/h2a8k0r3/mkonnect \
 If the release has [git-sync](git-sync.md) enabled, use `--reset-then-reuse-values` instead of
 `--reuse-values`, as the [git-sync upgrade steps](git-sync.md#upgrading) explain.
 
+An upgrade may replace the connector's key, which needs no action. Before you go back to an older
+version, read [what that means for the key](setup.md#going-back-to-an-older-version).
+
 To roll back a bad upgrade, find the revision to return to, then roll back to it:
 
 ```bash
@@ -638,9 +645,13 @@ connector's volume and is not removed by `helm uninstall`.)
 | `GATEWAY_URL must use wss://` | The gateway URL is plaintext `ws://`. Use `wss://`. For local development only, a loopback `ws://` URL is allowed with `ALLOW_INSECURE_GATEWAY=true`. |
 | Repeating `gateway connection failed` warnings | The connector can't reach the gateway. Confirm outbound HTTPS (443) to the host in the Gateway URL from the portal is allowed by your firewall/proxy. The connector retries with backoff (1s → 60s), so transient failures self-heal. |
 | Portal shows **degraded** after it was connected | The connector lost its heartbeat (stopped, or lost outbound access). Verify the container/pod is running and can still reach the gateway. |
-| First start fails with a registration error | The registration token is expired (24h) or already consumed. Generate a fresh token in the portal and restart. If an earlier attempt failed with `permission denied` while saving the key (below), the token was consumed then — you'll need a fresh one. |
+| First start fails with a registration error | The registration token is expired (24h) or already consumed. Generate a fresh token in the portal and restart; keep the data volume, so the connector can finish with the key it already made. If an earlier attempt failed with `permission denied` while saving the key (below), the token was consumed then — you'll need a fresh one. |
 | `cannot register: key directory … is not writable` | The connector refuses to register when it can't persist the key, so it doesn't waste the one-time token. This means the `/data` volume isn't writable by the container's non-root user (uid 65532). An **empty** named volume with a current image is writable automatically; if you reuse a **non-empty** volume created by an older image (or a bind mount, which Docker never initializes from the image), fix its ownership once: `docker run --rm -v mkonnect-data:/data alpine chown -R 65532:65532 /data`, then restart. |
 | `helm` or `docker pull` fails with `403 … authorization token has expired` (or another authorization error) for `public.ecr.aws` | A stale login to `public.ecr.aws` (for example from an earlier `helm registry login` or `docker login`) is sent with the request and rejected. The chart and images are public and need no login: run `helm registry logout public.ecr.aws` and `docker logout public.ecr.aws`, then try again. |
+| `cannot register: … does not support file locks`, or `lock the key files: …` | The file system of the data volume does not support file locks (`flock`), which protect the key when two connector processes share the volume. Use another volume or storage class. |
+| `cannot register: … cannot flush directory to disk` | The connector does not register until its key is sure to survive a power loss. It must be able to flush the key's directory and, unless that is a volume of its own, every directory above it on the same file system. Let the connector's user read the directory that the message names, or mount a volume for the key. Otherwise check the volume for errors, or use another storage class. |
+| `an earlier registration was not confirmed` | The connector made a key and offered it, but got no confirmation, and it has no registration token now. If the gateway did store the key, the next attempt succeeds by itself. If the message repeats, generate a fresh token in the portal, set it and restart; keep the data volume. |
+| `gateway rejected handshake (4001)` on a connector that was registered before | The gateway does not know the key on the volume. Typical causes: the volume was restored from a backup made before the key was replaced, or the connector was [moved back to an older version](setup.md#going-back-to-an-older-version) in the middle of a replacement. While a new key waits beside the current one, a few of these in a row are normal: the connector tries each key in turn. |
 | `key file has unsafe permissions` | The persisted key file is group/world-accessible. The connector requires owner-only (`0600`) access. On Kubernetes this shows after a pod restart when the volume's permissions are re-applied with the pod's `fsGroup` at each mount. Chart versions released after `0.3.9` set `fsGroupChangePolicy: OnRootMismatch` to avoid this; if it recurs after the fix below, your storage driver ignores that setting. Upgrade the chart, then restore the mode as described in [Restoring the key file mode](#restoring-the-key-file-mode): the upgrade alone does not repair a key that is already loosened. The key itself is unchanged, so no re-registration is needed. |
 
 ### Restoring the key file mode
@@ -658,10 +669,11 @@ kubectl --namespace "${NAMESPACE:?set NAMESPACE}" wait --for=delete pod --timeou
   --selector app.kubernetes.io/name=mkonnect,app.kubernetes.io/instance=mkonnect
 kubectl --namespace "${NAMESPACE:?set NAMESPACE}" run mkonnect-fixperms --rm -i --restart=Never \
   --image="$SHELL_IMAGE" --pod-running-timeout=5m \
-  --overrides='{"spec":{"securityContext":{"runAsUser":65532,"runAsGroup":65532},"containers":[{"name":"mkonnect-fixperms","image":"'"$SHELL_IMAGE"'","command":["sh","-c","ls -ln /data/key && chmod 600 /data/key && ls -ln /data/key"],"volumeMounts":[{"name":"data","mountPath":"/data"}]}],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"mkonnect-data"}}]}}'
+  --overrides='{"spec":{"securityContext":{"runAsUser":65532,"runAsGroup":65532},"containers":[{"name":"mkonnect-fixperms","image":"'"$SHELL_IMAGE"'","command":["sh","-c","ls -ln /data/key* && chmod 600 /data/key* && ls -ln /data/key*"],"volumeMounts":[{"name":"data","mountPath":"/data"}]}],"volumes":[{"name":"data","persistentVolumeClaim":{"claimName":"mkonnect-data"}}]}}'
 ```
 
-The first `ls` shows the current mode and the second confirms `-rw-------`. Then start the connector
+`/data/key*` also covers a new key that [waits for confirmation](setup.md#the-connectors-key)
+(`/data/key.next`), if there is one. The first `ls` shows the current mode and the second confirms `-rw-------`. Then start the connector
 again:
 
 ```bash

@@ -14,6 +14,10 @@ type TypedMessage struct {
 // HelloMsg is sent by the connector to the gateway to initiate a session.
 // On first run, RegistrationToken is set and Signature is nil.
 // On reconnect, Signature is set and RegistrationToken is empty.
+//
+// The last three fields offer the gateway a key this connector made. NewKeyProof is signed by that
+// key and RotationSignature by the current one, both over challenge||connector_id||new_public_key;
+// RotationSignature is absent at registration. An older gateway ignores all three.
 type HelloMsg struct {
 	Type              string `json:"type"`
 	ConnectorID       string `json:"connector_id"`
@@ -21,10 +25,15 @@ type HelloMsg struct {
 	ConnectorVersion  string `json:"connector_version"`
 	RegistrationToken string `json:"registration_token,omitempty"`
 	Signature         []byte `json:"signature,omitempty"`
+	NewPublicKey      []byte `json:"new_public_key,omitempty"`
+	NewKeyProof       []byte `json:"new_key_proof,omitempty"`
+	RotationSignature []byte `json:"rotation_signature,omitempty"`
 }
 
 // HandshakeOkMsg is sent by the gateway after a successful handshake (registration or reconnect).
-// PrivateKey is set only on first-run registration. DeprecationNotice and CriticalPatch implement
+// PrivateKey is set only on first-run registration with an older gateway, which makes the key itself.
+// KeyAccepted means the gateway now knows this connector by the HELLO's NewPublicKey; RotateKey asks
+// a connector whose key the gateway made to replace it. DeprecationNotice and CriticalPatch implement
 // the protocol_version compatibility window (ADR-063 §10) — a non-empty DeprecationNotice means
 // the connector's protocol_version is still accepted but scheduled for removal; CriticalPatch
 // means the gateway wants new tool dispatch suspended until the connector is updated.
@@ -33,6 +42,8 @@ type HandshakeOkMsg struct {
 	DeprecationNotice string `json:"deprecation_notice,omitempty"`
 	CriticalPatch     bool   `json:"critical_patch_required,omitempty"`
 	PrivateKey        []byte `json:"private_key,omitempty"`
+	RotateKey         bool   `json:"rotate_key,omitempty"`
+	KeyAccepted       bool   `json:"key_accepted,omitempty"`
 }
 
 // ChallengeMsg is sent by the gateway, unconditionally, as the first message on every
