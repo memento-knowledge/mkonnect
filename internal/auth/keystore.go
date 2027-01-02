@@ -96,9 +96,9 @@ func (k *KeyStore) EnsureWritable() error {
 
 // ProbeWritable is EnsureWritable without creating the key directory, which must already exist:
 // it writes and removes the same key-sized temporary file, so it also detects a device with no
-// room for the key, tries a lock on it and flushes the directories. It leaves no lock file behind, which could belong to the
-// wrong user. The operator preflight uses it, because that command may run as another user
-// than the connector and must not leave a directory the connector cannot use.
+// room for the key, tries a lock on it and flushes the directories. It leaves no lock file behind,
+// which could belong to the wrong user. The operator preflight uses it, because that command may run
+// as another user than the connector and must not leave a directory the connector cannot use.
 func (k *KeyStore) ProbeWritable() error {
 	dir := filepath.Dir(k.path)
 	f, err := os.CreateTemp(dir, ".keycheck-*.tmp")
@@ -181,9 +181,22 @@ var fsyncDir = func(dir string) error {
 	return d.Sync()
 }
 
+// flushDir is fsyncDir with an error that says what to do about it.
+func flushDir(dir string) error {
+	err := fsyncDir(dir)
+	if errors.Is(err, os.ErrPermission) {
+		return fmt.Errorf("%w: %s: the connector's user must be able to read it, or the key directory must be a volume of its own: %w", ErrNotDurable, dir, err)
+	}
+	if err != nil {
+		return fmt.Errorf("%w: %s: %w", ErrNotDurable, dir, err)
+	}
+	return nil
+}
+
 // makeDir creates the key directory and any missing directory above it, each one flushed into its
-// parent. A parent that cannot be flushed is an error and gets no new entry, so a directory below a
-// parent that this process cannot open was always made by someone else.
+// parent. A parent that cannot be flushed gets no new entry. A directory that exists already may still
+// not be durable, because another process can have been stopped before it flushed the parent: syncDirs
+// sees to that.
 func (k *KeyStore) makeDir() error {
 	dir, err := filepath.Abs(filepath.Dir(k.path))
 	if err != nil {
@@ -202,40 +215,64 @@ func (k *KeyStore) makeDir() error {
 	}
 	for _, d := range slices.Backward(missing) {
 		parent := filepath.Dir(d)
-		if err := fsyncDir(parent); err != nil {
-			return fmt.Errorf("%w: %s (create %s in advance): %w", ErrNotDurable, parent, d, err)
+		if err := flushDir(parent); err != nil {
+			return err
 		}
 		if err := os.Mkdir(d, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 			return err
 		}
-		if err := fsyncDir(parent); err != nil {
-			return fmt.Errorf("%w: %s: %w", ErrNotDurable, parent, err)
+		if err := flushDir(parent); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// syncDirs flushes the key directory, so that a file moved into place survives a power loss, and the
-// directories above it up to the mount point, in case a process was stopped between creating one and
-// flushing it. A parent that this process may not open is left out: see makeDir.
+// syncDirs flushes the key directory, so that a file moved into place survives a power loss, and every
+// directory above it up to the mount point. Each of those may hold an entry that an interrupted makeDir
+// did not flush, and nothing on disk tells such a directory from one made in advance, so a parent that
+// cannot be flushed is always an error.
 func (k *KeyStore) syncDirs() error {
-	dir, err := filepath.Abs(filepath.Dir(k.path))
+	// The directories that really hold the key, which a symbolic link in the path would hide.
+	dir, _ := filepath.Split(k.path)
+	if dir == "" {
+		dir = "."
+	}
+	dir, err := filepath.EvalSymlinks(dir)
+	if err == nil {
+		dir, err = filepath.Abs(dir)
+	}
+	if err == nil {
+		// Abs puts the working directory, which can contain links itself, before a relative path.
+		dir, err = filepath.EvalSymlinks(dir)
+	}
 	if err != nil {
-		return fmt.Errorf("flush key dir: %w", err)
+		return fmt.Errorf("%w: %w", ErrNotDurable, err)
 	}
 	for d := dir; ; d = filepath.Dir(d) {
-		if err := fsyncDir(d); err != nil && (d == dir || !errors.Is(err, os.ErrPermission)) {
-			return fmt.Errorf("%w: %s: %w", ErrNotDurable, d, err)
+		if err := flushDir(d); err != nil {
+			return err
 		}
-		if isMountPoint(d) {
+		mount, err := isMountPoint(d)
+		if err != nil {
+			return fmt.Errorf("%w: %w", ErrNotDurable, err)
+		}
+		if mount {
 			return nil
 		}
 	}
 }
 
-// isMountPoint reports whether dir is the root directory or on another device than its parent.
-func isMountPoint(dir string) bool {
+// isMountPoint reports whether dir, a path without symbolic links, is the root directory or on another
+// device than its parent. The entry for a mount point does not hold the key: the mount does.
+func isMountPoint(dir string) (bool, error) {
 	parent := filepath.Dir(dir)
+	if parent == dir {
+		return true, nil
+	}
 	var a, b unix.Stat_t
-	return parent == dir || unix.Stat(dir, &a) == nil && unix.Stat(parent, &b) == nil && a.Dev != b.Dev
+	if err := errors.Join(unix.Lstat(dir, &a), unix.Lstat(parent, &b)); err != nil {
+		return false, err
+	}
+	return a.Dev != b.Dev, nil
 }

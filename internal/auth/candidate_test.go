@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
@@ -321,29 +322,85 @@ func TestCandidateIsReturnedOnlyOnceDurable(t *testing.T) {
 	}
 }
 
-// A parent that this user may write but not open cannot be flushed, so nothing may be created in it. A
-// directory that exists there already was made by someone else, and is fine.
-func TestKeyDirectoryIsNotCreatedInAParentThatCannotBeFlushed(t *testing.T) {
+// A parent that this user may write but not open cannot be flushed. Nothing may be created in it, and a
+// directory that is there already may be one that an interrupted process did not flush, so no key in it
+// may be offered either.
+func TestParentThatCannotBeOpenedIsRefused(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("file permissions are not enforced for root")
 	}
 	parent := filepath.Join(t.TempDir(), "parent")
-	if err := os.Mkdir(parent, 0o300); err != nil {
+	if err := os.Mkdir(parent, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { os.Chmod(parent, 0o700) }) //nolint:errcheck
+	lockParent := func(mode os.FileMode) {
+		if err := os.Chmod(parent, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { lockParent(0o700) })
 	ks := NewKeyStore(filepath.Join(parent, "keys", "key"))
+
+	lockParent(0o300)
 	if _, err := ks.CreateCandidate(nil); !errors.Is(err, ErrNotDurable) {
-		t.Fatalf("err = %v, want ErrNotDurable", err)
+		t.Fatalf("CreateCandidate = %v, want ErrNotDurable", err)
 	}
 	if _, err := os.Stat(filepath.Dir(ks.path)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("the directory was created: %v", err)
 	}
+
+	// An earlier process made the directory and was stopped before it flushed the parent.
 	if err := os.Mkdir(filepath.Dir(ks.path), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ks.CreateCandidate(nil); err != nil {
-		t.Errorf("a directory made in advance was refused: %v", err)
+	put(t, ks.CandidatePath(), testKey(t))
+	_, createErr := ks.CreateCandidate(nil)
+	for name, err := range map[string]error{"CreateCandidate": createErr, "ReadyToOffer": ks.ReadyToOffer(), "EnsureWritable": ks.EnsureWritable()} {
+		if !errors.Is(err, ErrNotDurable) || !strings.Contains(err.Error(), "must be able to read") {
+			t.Errorf("%s = %v, want ErrNotDurable with the remedy", name, err)
+		}
+	}
+	lockParent(0o700)
+	if err := ks.ReadyToOffer(); err != nil {
+		t.Errorf("after the parent can be read: %v", err)
+	}
+}
+
+// One process made dir/a and was stopped before it flushed dir. Another reaches a through a symbolic
+// link, whose own parents are not the ones that hold the key.
+func TestSyncFollowsTheRealDirectories(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	real, links := filepath.Join(root, "real"), filepath.Join(root, "links")
+	if err := errors.Join(os.MkdirAll(filepath.Join(real, "a"), 0o700), os.Mkdir(links, 0o700),
+		os.Symlink(filepath.Join(real, "a"), filepath.Join(links, "keys"))); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(links)
+	for _, path := range []string{filepath.Join(links, "keys", "b", "key"), filepath.Join("keys", "b", "key"), filepath.Join(links, "keys", "key")} {
+		ks := NewKeyStore(path)
+		flushed := map[string]bool{}
+		old := fsyncDir
+		fsyncDir = func(d string) error { flushed[d] = true; return old(d) }
+		_, createErr := ks.CreateCandidate(nil)
+		clear(flushed)
+		readyErr := ks.ReadyToOffer()
+		fsyncDir = old
+		if err := errors.Join(createErr, readyErr); err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range []string{filepath.Join(real, "a"), real, root} {
+			if !flushed[d] {
+				t.Errorf("KEY_FILE=%s: %s was not flushed", path, d)
+			}
+		}
+		failSync(t, real)
+		if err := ks.ReadyToOffer(); !errors.Is(err, syscall.EIO) {
+			t.Errorf("KEY_FILE=%s: ReadyToOffer = %v although the real parent cannot be flushed", path, err)
+		}
+		fsyncDir = old
 	}
 }
 

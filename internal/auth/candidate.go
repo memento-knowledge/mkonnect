@@ -246,8 +246,9 @@ func (k *KeyStore) publishCandidate(replace bool) error {
 }
 
 // InstallKey makes accepted, a key the gateway has confirmed or issued, the current key. previous is
-// the current key that it replaces, nil at registration. If the key file holds a third key, another process has moved on to a later key, and that one is kept. An error means that accepted may
-// not be saved durably: the caller must keep it and try again.
+// the current key that it replaces, nil at registration. If the key file holds a third key, another
+// process has moved on to a later key, and that one is kept. An error means that accepted may not be
+// saved durably: the caller must keep it and try again.
 func (k *KeyStore) InstallKey(accepted, previous *mldsa65.PrivateKey) error {
 	unlock, err := k.lock()
 	if err != nil {
