@@ -346,17 +346,23 @@ func TestRegistersWithAnOlderGateway(t *testing.T) {
 	g.old, g.token = true, "tok"
 	c := newConnector(t, g, filepath.Join(t.TempDir(), "key"), "tok")
 	c.mustConnect()
-	c.wantSettled()
-	// The gateway is upgraded: the key it made is replaced at the connect after it asks.
-	g.old = false
-	before := g.stored
-	c.mustConnect()
-	c.mustConnect()
-	c.wantSettled()
-	if bytes.Equal(before, g.stored) {
-		t.Error("the key was not replaced")
+	if !bytes.Equal(publicKeyIn(t, c.path), g.stored) {
+		t.Fatal("the issued key is not the current key")
 	}
-	g.wantShapes("token+new", "login", "login+new+rotation")
+	// The candidate stays: another process may be offering it. Once the gateway supports it, it replaces
+	// the issued key.
+	candidate := publicKeyIn(t, c.path+".next")
+	if candidate == nil {
+		t.Fatal("the candidate was removed")
+	}
+	c.mustConnect()
+	g.old = false
+	c.mustConnect()
+	c.wantSettled()
+	if !bytes.Equal(candidate, g.stored) {
+		t.Error("the candidate did not replace the issued key")
+	}
+	g.wantShapes("token+new", "login+new+rotation", "login+new+rotation")
 }
 
 func TestRotatesAtTheNextConnect(t *testing.T) {
@@ -498,10 +504,11 @@ func TestAcceptedKeyIsKeptUntilItIsSaved(t *testing.T) {
 			c.mustConnect()
 			g.onHello = nil
 			c.mustConnect() // still broken
+			c.mustConnect()
 			repair()
 			c.mustConnect()
 			c.wantSettled()
-			g.wantShapes("token+new", "login", "login")
+			g.wantShapes("token+new", "login", "login", "login")
 		})
 	}
 }
@@ -535,6 +542,40 @@ func TestUnsavedKeyIsSavedWithoutAReconnect(t *testing.T) {
 	}
 }
 
+// The process is stopped while a key is unsaved, after the volume was repaired: the last try saves it.
+func TestUnsavedKeyIsSavedAtShutdown(t *testing.T) {
+	g := newFakeGateway(t)
+	g.token, g.old, g.hold = "tok", true, make(chan struct{})
+	dir := filepath.Join(t.TempDir(), "keys")
+	c := newConnector(t, g, filepath.Join(dir, "key"), "tok")
+	repairs := make(chan func(), 1)
+	g.onHello = func() { repairs <- breakVolume(t, dir) }
+	ctx, cancel := context.WithCancel(context.Background())
+	connected := make(chan struct{})
+	cfg := newTestConfig(g.srv.URL)
+	cfg.RegistrationToken = "tok"
+	client := gateway.NewClient(cfg, auth.NewKeyStore(c.path), connectedHandler{connected: connected})
+	done := make(chan struct{})
+	go func() { client.Run(ctx); close(done) }()
+	repair := <-repairs
+	<-connected // the first try to save has failed
+	repair()
+	cancel()
+	<-done
+	close(g.hold)
+	if publicKeyIn(t, c.path) == nil {
+		t.Error("the key was lost at shutdown")
+	}
+}
+
+// connectedHandler reports that the handshake is complete.
+type connectedHandler struct {
+	noopHandler
+	connected chan struct{}
+}
+
+func (h connectedHandler) OnConnected(context.Context, gateway.Sender) { close(h.connected) }
+
 // The same for a replacement, when the gateway accepts the new key only.
 func TestAcceptedReplacementIsKeptUntilItIsSaved(t *testing.T) {
 	g := newFakeGateway(t)
@@ -555,10 +596,12 @@ func TestAcceptedReplacementIsKeptUntilItIsSaved(t *testing.T) {
 	}
 	c.mustConnect()
 	g.onHello = nil
+	c.mustConnect() // still broken, so the old key cannot be read: the client must remember it
+	c.mustConnect()
 	repair()
 	c.mustConnect()
 	c.wantSettled()
-	g.wantShapes("login+new+rotation", "login")
+	g.wantShapes("login+new+rotation", "login", "login", "login")
 }
 
 // Another process registers while this one is dialing: its key is used and the token is not sent.
@@ -572,6 +615,25 @@ func TestTokenIsNotSentOnceAnotherProcessRegistered(t *testing.T) {
 			t.Error(err)
 		}
 		g.stored = auth.PublicKey(priv)
+	}
+	c.mustConnect()
+	g.wantShapes("login")
+	if g.token == "" {
+		t.Error("the token was spent")
+	}
+}
+
+// The key file exists but cannot be read, so it is not known that there is no current key: the token
+// must not be sent, but the candidate can still log in.
+func TestTokenIsNotSentWhenTheKeyFileCannotBeChecked(t *testing.T) {
+	g := newFakeGateway(t)
+	g.token = "tok"
+	c := newConnector(t, g, filepath.Join(t.TempDir(), "key"), "tok")
+	g.onDial = func() {
+		if err := os.WriteFile(c.path, []byte("x"), 0o644); err != nil {
+			t.Error(err)
+		}
+		g.stored = publicKeyIn(t, c.path+".next")
 	}
 	c.mustConnect()
 	g.wantShapes("login")

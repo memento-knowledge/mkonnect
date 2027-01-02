@@ -168,6 +168,8 @@ func warnIfKeyCannotBeReplaced(r *checkResult, ks *auth.KeyStore, path string) {
 			reason = "is on a read-only file system"
 		} else if errors.Is(err, auth.ErrNoFileLocks) {
 			reason = "is on a file system without file locks (flock)"
+		} else if errors.Is(err, auth.ErrNotDurable) {
+			reason = "cannot be flushed to disk"
 		}
 		r.Status = statusWarn
 		r.Detail = fmt.Sprintf("%s holds the signing key (this connector is already enrolled), but %s %s: the connector works, but it cannot replace its key when the gateway asks it to", path, dir, reason)
@@ -206,6 +208,9 @@ func keyProbeVerdict(err error, dir string) (checkStatus, string, string) {
 	case errors.Is(err, auth.ErrNoFileLocks):
 		return statusFail, fmt.Sprintf("the file system of %s does not support file locks (flock), which the connector needs to save its key safely", dir),
 			"put the data volume on a file system, or a storage class, that supports them"
+	case errors.Is(err, auth.ErrNotDurable):
+		return statusFail, fmt.Sprintf("%s cannot be flushed to disk, so the signing key might not survive a power loss, and the connector would not register", dir),
+			"check the volume for errors, or put it on a file system, or a storage class, that supports flushing a directory (fsync)"
 	case errors.Is(err, syscall.EROFS):
 		return statusFail, fmt.Sprintf("%s is on a read-only file system, so the signing key cannot be saved", dir),
 			"mount the data volume read-write, for this check as well as for the connector (a `:ro` mount cannot be used for the connector's own start)"

@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/cloudflare/circl/sign/mldsa/mldsa65"
 	"golang.org/x/sys/unix"
@@ -20,6 +21,10 @@ var ErrUnsafeKeyPermissions = errors.New("key file has unsafe permissions")
 // ErrNoFileLocks is returned (wrapped) by EnsureWritable and ProbeWritable when the file system of the
 // key directory cannot lock files, which every change to the key files needs.
 var ErrNoFileLocks = errors.New("the file system does not support file locks (flock)")
+
+// ErrNotDurable is returned (wrapped) when a directory cannot be flushed to disk, so a key file in it
+// might not survive a power loss.
+var ErrNotDurable = errors.New("cannot flush directory to disk")
 
 // errBadKeyContent marks a key file that was read but does not hold a key.
 var errBadKeyContent = errors.New("not an ML-DSA-65 private key")
@@ -83,7 +88,7 @@ func loadKeyFile(path string) (*mldsa65.PrivateKey, bool, error) {
 // mirroring what Save does, so a success here predicts that Save will succeed.
 func (k *KeyStore) EnsureWritable() error {
 	dir := filepath.Dir(k.path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := k.makeDir(); err != nil {
 		return fmt.Errorf("create key dir %s: %w", dir, err)
 	}
 	return k.ProbeWritable()
@@ -91,7 +96,7 @@ func (k *KeyStore) EnsureWritable() error {
 
 // ProbeWritable is EnsureWritable without creating the key directory, which must already exist:
 // it writes and removes the same key-sized temporary file, so it also detects a device with no
-// room for the key, and tries a lock on it. It leaves no lock file behind, which could belong to the
+// room for the key, tries a lock on it and flushes the directories. It leaves no lock file behind, which could belong to the
 // wrong user. The operator preflight uses it, because that command may run as another user
 // than the connector and must not leave a directory the connector cannot use.
 func (k *KeyStore) ProbeWritable() error {
@@ -114,7 +119,7 @@ func (k *KeyStore) ProbeWritable() error {
 	if lockErr != nil {
 		return fmt.Errorf("key directory %s: %w: %w", dir, ErrNoFileLocks, lockErr)
 	}
-	return nil
+	return k.syncDirs()
 }
 
 // flock is a variable so that a test can stand in for a file system without file locks.
@@ -123,7 +128,7 @@ var flock = unix.Flock
 // Save writes the private key to disk with 0600 permissions, replacing any key there.
 // It creates parent directories as needed.
 func (k *KeyStore) Save(priv *mldsa65.PrivateKey) error {
-	if err := os.MkdirAll(filepath.Dir(k.path), 0700); err != nil {
+	if err := k.makeDir(); err != nil {
 		return fmt.Errorf("create key dir: %w", err)
 	}
 	// Write to temp file then rename for atomicity
@@ -176,25 +181,61 @@ var fsyncDir = func(dir string) error {
 	return d.Sync()
 }
 
-// syncDirs flushes the key directory and the directories above it, so that a file moved into place
-// survives a power loss, also when the key directory itself is new. A file system that cannot flush a
-// directory is not an error, and neither is a parent this process may not open or write: it did not
-// create anything there.
+// makeDir creates the key directory and any missing directory above it, each one flushed into its
+// parent. A parent that cannot be flushed is an error and gets no new entry, so a directory below a
+// parent that this process cannot open was always made by someone else.
+func (k *KeyStore) makeDir() error {
+	dir, err := filepath.Abs(filepath.Dir(k.path))
+	if err != nil {
+		return err
+	}
+	var missing []string
+	for d := dir; ; d = filepath.Dir(d) {
+		_, err := os.Stat(d)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		missing = append(missing, d)
+	}
+	for _, d := range slices.Backward(missing) {
+		parent := filepath.Dir(d)
+		if err := fsyncDir(parent); err != nil {
+			return fmt.Errorf("%w: %s (create %s in advance): %w", ErrNotDurable, parent, d, err)
+		}
+		if err := os.Mkdir(d, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		if err := fsyncDir(parent); err != nil {
+			return fmt.Errorf("%w: %s: %w", ErrNotDurable, parent, err)
+		}
+	}
+	return nil
+}
+
+// syncDirs flushes the key directory, so that a file moved into place survives a power loss, and the
+// directories above it up to the mount point, in case a process was stopped between creating one and
+// flushing it. A parent that this process may not open is left out: see makeDir.
 func (k *KeyStore) syncDirs() error {
 	dir, err := filepath.Abs(filepath.Dir(k.path))
 	if err != nil {
 		return fmt.Errorf("flush key dir: %w", err)
 	}
 	for d := dir; ; d = filepath.Dir(d) {
-		err := fsyncDir(d)
-		switch {
-		case err == nil, errors.Is(err, unix.EINVAL), errors.Is(err, unix.ENOTSUP):
-		case d != dir && (errors.Is(err, os.ErrPermission) || errors.Is(err, unix.EROFS)):
-		default:
-			return fmt.Errorf("flush key dir: %w", err)
+		if err := fsyncDir(d); err != nil && (d == dir || !errors.Is(err, os.ErrPermission)) {
+			return fmt.Errorf("%w: %s: %w", ErrNotDurable, d, err)
 		}
-		if d == filepath.Dir(d) {
+		if isMountPoint(d) {
 			return nil
 		}
 	}
+}
+
+// isMountPoint reports whether dir is the root directory or on another device than its parent.
+func isMountPoint(dir string) bool {
+	parent := filepath.Dir(dir)
+	var a, b unix.Stat_t
+	return parent == dir || unix.Stat(dir, &a) == nil && unix.Stat(parent, &b) == nil && a.Dev != b.Dev
 }

@@ -86,7 +86,7 @@ type HandshakeInfo struct {
 type Handler interface {
 	// OnHandshake runs synchronously when the gateway accepts the HELLO (handshake_ok),
 	// before OnConnected and the read loop, so the connector can set state (for example a
-	// critical-patch gate) before any message is dispatched. It runs before the
+	// critical-patch gate) before any message is dispatched. It runs after the
 	// key files are updated.
 	OnHandshake(info HandshakeInfo)
 
@@ -208,6 +208,12 @@ func (c *Client) writeBinary(ctx context.Context, conn *websocket.Conn, b []byte
 // Run connects to the gateway and maintains the connection with exponential backoff.
 // It blocks until ctx is cancelled.
 func (c *Client) Run(ctx context.Context) {
+	defer func() {
+		if c.unsaved != nil {
+			c.saveUnsaved() // the last chance before the process ends
+		}
+	}()
+
 	backoff := time.Second
 	const maxBackoff = 60 * time.Second
 
@@ -282,13 +288,6 @@ func (c *Client) Connect(ctx context.Context) error {
 	challenge, err := c.readChallenge(handshakeCtx, conn)
 	if err != nil {
 		return fmt.Errorf("read challenge: %w", err)
-	}
-	if keys.current == nil {
-		// Another process may have registered while this one was dialing. Its key logs in; the token
-		// must not be sent any more.
-		if current, found, err := c.keyStore.Load(); err == nil && found {
-			keys = keyPair{current: current}
-		}
 	}
 	if err := c.authenticate(handshakeCtx, conn, keys, challenge); err != nil {
 		stage := "reconnect"

@@ -79,8 +79,8 @@ func packPrivateKey(priv *mldsa65.PrivateKey) []byte {
 	return buf[:]
 }
 
-// sameKey reports whether two private keys are the same, or both absent.
-func sameKey(a, b *mldsa65.PrivateKey) bool {
+// SameKey reports whether two private keys are the same, or both absent.
+func SameKey(a, b *mldsa65.PrivateKey) bool {
 	if a == nil || b == nil {
 		return a == b
 	}

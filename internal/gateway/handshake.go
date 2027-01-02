@@ -96,12 +96,22 @@ func (c *Client) loadKeys() (keyPair, error) {
 // saveUnsaved tries again to save the key that install could not.
 func (c *Client) saveUnsaved() bool {
 	if err := c.keyStore.InstallKey(c.unsaved, c.replaces); err != nil {
-		slog.Error("this connector's key is still not saved; a restart now could lose it", "err", err)
+		c.reportUnsaved(err)
 		return false
 	}
 	slog.Info("this connector's key is saved now")
 	c.unsaved, c.replaces, c.login = nil, nil, loginOffer
 	return true
+}
+
+// reportUnsaved logs that the unsaved key could not be installed. Only a key that no file holds is at
+// risk.
+func (c *Client) reportUnsaved(err error) {
+	if c.keyStore.Holds(c.unsaved) {
+		slog.Warn("this connector's new key is on the volume, but it could not be installed as the current key; trying again", "err", err)
+		return
+	}
+	slog.Error("this connector's key could not be saved, and only this process has it: a restart now would lose it; trying again", "err", err)
 }
 
 // saveRetryInterval is how often a connected client tries to save an unsaved key, so that a repaired
@@ -209,7 +219,23 @@ func (c *Client) authenticate(ctx context.Context, conn *websocket.Conn, keys ke
 	mode := keys.mode(c.login)
 
 	hello := c.buildHello(keys, mode, challenge)
-	if err := c.writeMsg(ctx, conn, hello); err != nil {
+	var err error
+	if hello.RegistrationToken == "" {
+		err = c.writeMsg(ctx, conn, hello)
+	} else {
+		// Another process must not install a key between the last look at the files and this write.
+		checkErr := c.keyStore.WhileUnregistered(func() {
+			writeCtx, cancel := context.WithTimeout(ctx, tokenWriteTimeout)
+			defer cancel()
+			err = c.writeMsg(writeCtx, conn, hello)
+		})
+		if checkErr != nil {
+			keys = c.withoutToken(keys, checkErr)
+			mode = keys.mode(c.login)
+			err = c.writeMsg(ctx, conn, c.buildHello(keys, mode, challenge))
+		}
+	}
+	if err != nil {
 		return fmt.Errorf("send hello: %w", err)
 	}
 	ok, err := readHandshakeResult(ctx, conn)
@@ -231,8 +257,29 @@ func (c *Client) authenticate(ctx context.Context, conn *websocket.Conn, keys ke
 	if ok.DeprecationNotice != "" {
 		slog.Warn("gateway reports this connector's protocol_version is deprecated", "notice", ok.DeprecationNotice)
 	}
+	// The keys first: one that the gateway issued exists only in memory until it is saved.
+	if err := c.settleKeys(keys, mode, ok); err != nil {
+		return err
+	}
 	c.handler.OnHandshake(HandshakeInfo{CriticalPatch: ok.CriticalPatch})
-	return c.settleKeys(keys, mode, ok)
+	return nil
+}
+
+// tokenWriteTimeout bounds the write that holds the key lock. It is shorter than the time another
+// process waits for that lock.
+const tokenWriteTimeout = 3 * time.Second
+
+// withoutToken returns what to present instead of keys when the registration token must not be sent:
+// the key another process has installed, or else a plain login with the candidate.
+func (c *Client) withoutToken(keys keyPair, reason error) keyPair {
+	if errors.Is(reason, auth.ErrKeyChanged) {
+		if current, found, err := c.keyStore.Load(); err == nil && found {
+			return keyPair{current: current}
+		}
+	}
+	slog.Warn("not using the registration token, because the key files could not be checked", "err", reason)
+	keys.offer, keys.cannotRegister = false, reason
+	return keys
 }
 
 // buildHello assembles the HELLO that presents keys in the given mode. The registration token is
@@ -271,7 +318,8 @@ func (c *Client) settleKeys(keys keyPair, mode loginMode, ok proto.HandshakeOkMs
 		c.install(keys.candidate, keys.current)
 
 	case keys.current == nil:
-		// An older gateway, which makes the key itself.
+		// An older gateway, which makes the key itself. The candidate stays, to be offered once the
+		// gateway can use it: another process may be offering it already.
 		if len(ok.PrivateKey) == 0 {
 			return errors.New("gateway accepted the registration but confirmed no key")
 		}
@@ -279,15 +327,14 @@ func (c *Client) settleKeys(keys keyPair, mode loginMode, ok proto.HandshakeOkMs
 		if err != nil {
 			return fmt.Errorf("unmarshal private key: %w", err)
 		}
-		if c.install(priv, nil) {
-			if err := c.keyStore.RemoveCandidate(keys.candidate); err != nil {
-				slog.Warn("could not remove the unused candidate key", "err", err)
-			}
-		}
+		c.install(priv, nil)
 
 	default:
-		// The gateway knows the connector by its current key, so no other key is waiting to be saved.
-		c.unsaved, c.replaces = nil, nil
+		// The gateway knows the connector by its current key, so no other key needs saving. That key
+		// itself may: it can be visible in the file without being flushed to disk.
+		if c.unsaved != nil && !auth.SameKey(c.unsaved, keys.current) {
+			c.unsaved, c.replaces = nil, nil
+		}
 		if ok.RotateKey && keys.candidate == nil {
 			// Offered at the next connect, whenever that is: reconnecting now would interrupt requests.
 			c.makeCandidate(keys.current)
@@ -298,15 +345,18 @@ func (c *Client) settleKeys(keys keyPair, mode loginMode, ok proto.HandshakeOkMs
 
 // install saves key, which the gateway knows this connector by now, as the current key in place of
 // previous. If that fails, the client keeps the key and tries again until it is saved.
-func (c *Client) install(key, previous *mldsa65.PrivateKey) bool {
+func (c *Client) install(key, previous *mldsa65.PrivateKey) {
+	if c.unsaved != nil && auth.SameKey(c.unsaved, key) {
+		// Still the same key: what it replaces was read when the files were last known to be good.
+		previous = c.replaces
+	}
 	if err := c.keyStore.InstallKey(key, previous); err != nil {
-		slog.Error("the gateway accepted this connector's key, but it could not be saved as the current key; trying again, and a restart before that could lose it", "err", err)
 		c.unsaved, c.replaces, c.login = key, previous, loginCandidate
-		return false
+		c.reportUnsaved(err)
+		return
 	}
 	c.unsaved, c.replaces = nil, nil
 	slog.Info("the gateway accepted this connector's key")
-	return true
 }
 
 // readHandshakeResult reads the gateway's answer to HELLO. A refusal is returned as a *rejectedError.

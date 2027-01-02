@@ -33,7 +33,8 @@ The connector is deliberately lightweight. A single instance needs:
   Docker volume, or a `PersistentVolumeClaim`; the chart default is `1Gi`, though it uses far
   less). The connector makes the key at registration and uses it on every reconnect; losing it means
   re-registering. The volume must support file locks
-  (`flock`), which local disks and the usual block-storage classes do. The chart's volume is `ReadWriteOnce`, so it can be attached to one node at a time.
+  (`flock`) and flushing a directory to disk (`fsync`), which local disks and the usual block-storage
+  classes do. The chart's volume is `ReadWriteOnce`, so it can be attached to one node at a time.
   If an updated pod can start on another node, set the chart value `strategy.type` to `Recreate`
   (`--set strategy.type=Recreate`), which stops the old pod before the new one starts; otherwise the
   update can wait forever for the volume. The connector is disconnected for that short time. The
@@ -84,7 +85,7 @@ see [Taking the token from an existing Secret (GitOps)](#taking-the-token-from-a
 | Release ID / chart version | `RELEASE_ID` (Docker) / `CHART_VERSION` (Helm), both optional | **Not needed:** without one, you get the newest release. Set one only to pin a release; see [Choosing a release](#choosing-a-release). |
 
 The registration token is a one-time secret. It is consumed on first startup; after that the
-connector authenticates with the private key it made for itself and the token is no longer needed.
+connector authenticates with its private key and the token is no longer needed.
 Memento gets only the public key; see [The connector's key](setup.md#the-connectors-key).
 
 `REGISTRATION_TOKEN_FILE` is an alternative to `REGISTRATION_TOKEN`: an absolute path to an
@@ -647,7 +648,8 @@ connector's volume and is not removed by `helm uninstall`.)
 | First start fails with a registration error | The registration token is expired (24h) or already consumed. Generate a fresh token in the portal and restart; keep the data volume, so the connector can finish with the key it already made. If an earlier attempt failed with `permission denied` while saving the key (below), the token was consumed then — you'll need a fresh one. |
 | `cannot register: key directory … is not writable` | The connector refuses to register when it can't persist the key, so it doesn't waste the one-time token. This means the `/data` volume isn't writable by the container's non-root user (uid 65532). An **empty** named volume with a current image is writable automatically; if you reuse a **non-empty** volume created by an older image (or a bind mount, which Docker never initializes from the image), fix its ownership once: `docker run --rm -v mkonnect-data:/data alpine chown -R 65532:65532 /data`, then restart. |
 | `helm` or `docker pull` fails with `403 … authorization token has expired` (or another authorization error) for `public.ecr.aws` | A stale login to `public.ecr.aws` (for example from an earlier `helm registry login` or `docker login`) is sent with the request and rejected. The chart and images are public and need no login: run `helm registry logout public.ecr.aws` and `docker logout public.ecr.aws`, then try again. |
-| `cannot register: … does not support file locks` | The file system of the data volume does not support file locks (`flock`), which protect the key when two connector processes share the volume. Use another volume or storage class. |
+| `cannot register: … does not support file locks`, or `lock the key files: …` | The file system of the data volume does not support file locks (`flock`), which protect the key when two connector processes share the volume. Use another volume or storage class. |
+| `cannot register: … cannot flush directory to disk` | The connector does not register until its key is sure to survive a power loss. If the message says to create a directory in advance, do that, owned by the user the connector runs as with mode `0700`. Otherwise check the volume for errors, or use another volume or storage class. |
 | `an earlier registration was not confirmed` | The connector made a key and offered it, but got no confirmation, and it has no registration token now. If the gateway did store the key, the next attempt succeeds by itself. If the message repeats, generate a fresh token in the portal, set it and restart; keep the data volume. |
 | `gateway rejected handshake (4001)` on a connector that was registered before | The gateway does not know the key on the volume. Typical causes: the volume was restored from a backup made before the key was replaced, or the connector was [moved back to an older version](setup.md#going-back-to-an-older-version) in the middle of a replacement. While a new key waits beside the current one, a few of these in a row are normal: the connector tries each key in turn. |
 | `key file has unsafe permissions` | The persisted key file is group/world-accessible. The connector requires owner-only (`0600`) access. On Kubernetes this shows after a pod restart when the volume's permissions are re-applied with the pod's `fsGroup` at each mount. Chart versions released after `0.3.9` set `fsGroupChangePolicy: OnRootMismatch` to avoid this; if it recurs after the fix below, your storage driver ignores that setting. Upgrade the chart, then restore the mode as described in [Restoring the key file mode](#restoring-the-key-file-mode): the upgrade alone does not repair a key that is already loosened. The key itself is unchanged, so no re-registration is needed. |

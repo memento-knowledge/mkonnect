@@ -41,7 +41,7 @@ func (k *KeyStore) CandidatePath() string { return k.path + candidateSuffix }
 // system that cannot lock files is an error: without it, one process could destroy a key another one
 // has just had accepted.
 func (k *KeyStore) lock() (unlock func(), err error) {
-	if err := os.MkdirAll(filepath.Dir(k.path), 0700); err != nil {
+	if err := k.makeDir(); err != nil {
 		return nil, fmt.Errorf("create key dir: %w", err)
 	}
 	fd, err := unix.Open(k.path+lockSuffix, unix.O_RDWR|unix.O_CREAT|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0600)
@@ -51,6 +51,7 @@ func (k *KeyStore) lock() (unlock func(), err error) {
 	for deadline := time.Now().Add(lockTimeout); ; time.Sleep(20 * time.Millisecond) {
 		err := flock(fd, unix.LOCK_EX|unix.LOCK_NB)
 		if err == nil {
+			k.sweepTemp()
 			return func() { unix.Close(fd) }, nil //nolint:errcheck // closing releases the lock
 		}
 		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EINTR) || time.Now().After(deadline) {
@@ -58,6 +59,37 @@ func (k *KeyStore) lock() (unlock func(), err error) {
 			return nil, fmt.Errorf("lock the key files: %w", err)
 		}
 	}
+}
+
+// staleTemp is the age at which a temporary file can only be left over from a process that was killed.
+const staleTemp = time.Hour
+
+// sweepTemp removes old temporary files, which can hold a copy of a private key. Failing to is not an
+// error.
+func (k *KeyStore) sweepTemp() {
+	dir := filepath.Dir(k.path)
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		info, err := e.Info()
+		if err != nil || !info.Mode().IsRegular() || time.Since(info.ModTime()) < staleTemp {
+			continue
+		}
+		key, _ := filepath.Match(".key-*.tmp", e.Name())
+		probe, _ := filepath.Match(".keycheck-*.tmp", e.Name())
+		if key || probe {
+			os.Remove(filepath.Join(dir, e.Name())) //nolint:errcheck
+		}
+	}
+}
+
+// Holds reports whether one of the key files holds key. It needs no lock.
+func (k *KeyStore) Holds(key *mldsa65.PrivateKey) bool {
+	// The candidate first: it only ever moves from there to the key file.
+	if candidate, found, err := k.LoadCandidate(); err == nil && found && SameKey(candidate, key) {
+		return true
+	}
+	current, found, err := k.Load()
+	return err == nil && found && SameKey(current, key)
 }
 
 // Keys is what the key files hold.
@@ -82,7 +114,7 @@ func (k *KeyStore) LoadKeys() (Keys, error) {
 		afterCurrentRead()
 		candidate, _, candidateErr := k.LoadCandidate()
 		var again *mldsa65.PrivateKey
-		if again, _, err = k.Load(); err == nil && sameKey(current, again) {
+		if again, _, err = k.Load(); err == nil && SameKey(current, again) {
 			return Keys{Current: current, Candidate: candidate, CandidateErr: candidateErr}, nil
 		}
 		current = again
@@ -156,7 +188,7 @@ func (k *KeyStore) CreateCandidate(current *mldsa65.PrivateKey) (*mldsa65.Privat
 	if err != nil {
 		return nil, err
 	}
-	if !sameKey(onDisk, current) {
+	if !SameKey(onDisk, current) {
 		return nil, ErrKeyChanged
 	}
 	_, found, err := k.LoadCandidate()
@@ -214,8 +246,7 @@ func (k *KeyStore) publishCandidate(replace bool) error {
 }
 
 // InstallKey makes accepted, a key the gateway has confirmed or issued, the current key. previous is
-// the current key that it replaces, nil at registration. If the key file holds neither of the two,
-// another process has moved on to a later key, and that one is kept. An error means that accepted may
+// the current key that it replaces, nil at registration. If the key file holds a third key, another process has moved on to a later key, and that one is kept. An error means that accepted may
 // not be saved durably: the caller must keep it and try again.
 func (k *KeyStore) InstallKey(accepted, previous *mldsa65.PrivateKey) error {
 	unlock, err := k.lock()
@@ -229,15 +260,19 @@ func (k *KeyStore) InstallKey(accepted, previous *mldsa65.PrivateKey) error {
 		return err
 	}
 	candidate, _, candidateErr := k.LoadCandidate()
-	isCandidate := candidateErr == nil && candidate != nil && sameKey(candidate, accepted)
+	isCandidate := candidateErr == nil && candidate != nil && SameKey(candidate, accepted)
 	switch {
-	case sameKey(onDisk, accepted):
+	case SameKey(onDisk, accepted):
 		if isCandidate {
+			// Flushed first, so that one of the two copies survives a power loss at any point.
+			if err := k.syncDirs(); err != nil {
+				return err
+			}
 			if err := os.Remove(k.CandidatePath()); err != nil {
 				return fmt.Errorf("remove candidate key file: %w", err)
 			}
 		}
-	case !sameKey(onDisk, previous):
+	case onDisk != nil && !SameKey(onDisk, previous):
 		return nil
 	case isCandidate:
 		if err := os.Rename(k.CandidatePath(), k.path); err != nil {
@@ -249,19 +284,21 @@ func (k *KeyStore) InstallKey(accepted, previous *mldsa65.PrivateKey) error {
 	return k.syncDirs()
 }
 
-// RemoveCandidate removes the candidate file if it still holds candidate.
-func (k *KeyStore) RemoveCandidate(candidate *mldsa65.PrivateKey) error {
+// WhileUnregistered runs send while holding the lock, if there is no current key. It is for the HELLO
+// that carries the registration token: no other process can install a key before the token is out. It
+// returns ErrKeyChanged, without running send, when there is a current key, and any other error when
+// that could not be established.
+func (k *KeyStore) WhileUnregistered(send func()) error {
 	unlock, err := k.lock()
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	onDisk, found, err := k.LoadCandidate()
-	if err != nil || !found || !sameKey(onDisk, candidate) {
+	if _, found, err := k.Load(); err != nil {
 		return err
+	} else if found {
+		return ErrKeyChanged
 	}
-	if err := os.Remove(k.CandidatePath()); err != nil {
-		return fmt.Errorf("remove candidate key file: %w", err)
-	}
-	return k.syncDirs()
+	send()
+	return nil
 }

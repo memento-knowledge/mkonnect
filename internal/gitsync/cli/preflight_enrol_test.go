@@ -441,6 +441,7 @@ func TestKeyProbeVerdict(t *testing.T) {
 		{"no space", fmt.Errorf("write: %w", syscall.ENOSPC), "fail", "no free space"},
 		{"quota", fmt.Errorf("write: %w", syscall.EDQUOT), "fail", "no free space"},
 		{"no file locks", fmt.Errorf("create: %w", auth.ErrNoFileLocks), "fail", "file locks"},
+		{"cannot flush", fmt.Errorf("probe: %w", auth.ErrNotDurable), "fail", "cannot be flushed"},
 		{"read-only file system", fmt.Errorf("create: %w", syscall.EROFS), "fail", "read-only"},
 		{"permission", fmt.Errorf("create: %w", syscall.EACCES), "fail", "not writable"},
 	}

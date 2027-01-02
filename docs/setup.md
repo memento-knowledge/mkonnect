@@ -852,12 +852,12 @@ file.
 
 If the log says that the gateway accepted the key but it could not be saved, repair the volume (free
 space, permissions, a read-only mount) before you restart the connector: until then the running
-process may hold the only copy. It tries again every 30 seconds, and the log says when the key is saved.
+process may hold the only copy. It tries again at least once a minute, and the log says when the key is saved.
 
 **Replacement.** After you upgrade a connector whose key the gateway made, the gateway asks it to make
 its own. The connector saves the new key and offers
 it at its next reconnect; running requests are not interrupted, and you do not register again. The key
-directory must be writable, on a file system that supports file locks (`flock`), otherwise the connector logs a warning and keeps its current key.
+directory must be writable, on a file system that supports file locks (`flock`) and flushing a directory (`fsync`), otherwise the connector logs a warning and keeps its current key.
 
 **Protect the volume.** Whoever has the private key can connect as this connector. Encrypt the data
 volume, and limit who can read it, its snapshots and its backups, which hold a copy of the key.
@@ -870,10 +870,10 @@ start it.
 ### Going back to an older version
 
 An older version reads only `KEY_FILE`. Once a replacement is finished, that file holds the new key, so
-going back works. It fails only if the gateway accepted the new key but the connector could not finish,
-because the answer was lost or the file could not be renamed, and the older version started before the
-connector reconnected: `KEY_FILE.next` then holds the key that the gateway
-knows, and the older version is refused with `4001`. Install the newer version again. It repairs this by
+going back works. It fails if the gateway accepted a new key, at the first registration or in a
+replacement, but the connector could not finish, because the answer was lost or the file could not be
+renamed, and the older version started before the connector reconnected: `KEY_FILE.next` then holds the
+key that the gateway knows, and the older version is refused with `4001`. Install the newer version again. It repairs this by
 itself, without a new registration.
 
 ## Verify a tool from the portal
